@@ -600,7 +600,12 @@ function Invoke-PetUpdate([string]$targetDir, [string]$currentVersion, [string]$
             $out.ok = $true; $out.status = 'updated'
             # best-effort：更新完成后顺手把 DSH 插件通道补齐（只走真实网络路径；
             # 测试注入 $fetcher 时跳过，保持测试不触网）。失败不影响本次更新结果。
-            if ($null -eq $fetcher) {
+            # 【零插件模式】主脚本在 pluginAutoHeal 关闭时设置进程环境变量
+            # KUNPET_NO_PLUGIN=1（后台 runspace 与主进程共享环境），这里据此跳过，
+            # 避免「检查更新」顺手把用户刚卸掉的 DSH 插件又装回去。
+            $skipHeal = $false
+            try { if ($env:KUNPET_NO_PLUGIN -eq '1') { $skipHeal = $true } } catch { }
+            if (-not $skipHeal -and $null -eq $fetcher) {
                 try {
                     if (-not (Test-PetPluginLive)) {
                         $pr = Ensure-PetDshPlugin

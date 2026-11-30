@@ -63,7 +63,7 @@ $Config = @{
     Scale       = 0.62
     # 当前版本（检查更新时与远端的 version.json 比较）。
     # 这里写死一份「兜底值」：读不到 version.json 时也能正常判断。
-    Version     = '2.4.13'
+    Version     = '2.4.14'
     # 更新源与仓库（检查更新用）
     UpdateRawBase = 'https://raw.githubusercontent.com/ddldydd/kun-desktop-pet/main'
     RepoUrl       = 'https://github.com/ddldydd/kun-desktop-pet'
@@ -744,6 +744,7 @@ $state = [hashtable]::Synchronized(@{
     questionMulti   = $false
     questionKind    = ''         # 'plan-review' = Agent 提交方案等批准
     questionApprove = ''
+    questionKey     = ''         # 问题指纹（callId/哈希）：新问题一定重新提醒
     gapPx = -18
     floating = $true
     # ---- 气泡（信息框）配色 ----
@@ -774,6 +775,10 @@ $state = [hashtable]::Synchronized(@{
     # wanderEnabled: 是否让小宠自己在桌面上溜达（右键菜单开关，持久化）
     # 默认**关**：宠物自己会动是有打扰性的，必须由用户主动开启。
     wanderEnabled = $false
+    # pluginAutoHeal: 允许「启动时自动补装 DSH 插件」。默认**关** —— 零插件模式下
+    # 桌宠完全靠会话投影缓存（明文 JSON）读任务进展与提问提示，不装任何 DSH 插件；
+    # 以后想要桌宠上直接点同意/拒绝（插件通道）的人再手动打开。
+    pluginAutoHeal = $false
     wanderTargetX = $null      # 当前目标点（$null = 需要挑一个新的）
     wanderTargetY = $null
     wanderRestUntil = [datetime]::MinValue   # 走到目标后歇到什么时候
@@ -1523,16 +1528,24 @@ Function Get-StateFromHarness {
             # ② state='continued' 表示已经答过、Agent 正在继续，不能再当成等待。
             # 以前这两点都没处理，所以气泡永远只说“Agent 正在等待你的回答”。
             $activeQuestions = @()
+            $activeCallIds = @()   # 与 activeQuestions 平行：每个问题所在条目的 callId
             if ($userQuestions -and $userQuestions.questions -and $userQuestions.questions.active) {
                 foreach ($entry in @($userQuestions.questions.active)) {
                     if ($null -eq $entry) { continue }
                     $entryState = ''
                     try { if ($entry.state) { $entryState = [string]$entry.state } } catch { }
                     if ($entryState -eq 'continued') { continue }
+                    $entryCallId = ''
+                    try { if ($entry.callId) { $entryCallId = [string]$entry.callId } } catch { }
                     $nested = @()
                     try { $nested = @($entry.questions) } catch { $nested = @() }
                     if ($nested.Count -eq 0) { $nested = @($entry) }   # 兼容扁平结构
-                    foreach ($q in $nested) { if ($null -ne $q) { $activeQuestions += $q } }
+                    foreach ($q in $nested) {
+                        if ($null -ne $q) {
+                            $activeQuestions += $q
+                            $activeCallIds += $entryCallId
+                        }
+                    }
                 }
             }
             $questionText = ''
@@ -1542,8 +1555,18 @@ Function Get-StateFromHarness {
             $questionMulti = $false
             $questionKind = ''
             $questionApprove = ''
+            $questionKey = ''
             if ($activeQuestions.Count -gt 0) {
                 $q = $activeQuestions[0]
+                # 问题指纹：callId（挂在条目上）优先，取不到就用问题文本哈希。
+                # 用途：Update-Alerts 的 key 带上它 —— 同一会话第二次提问（key 相同的
+                # 老问题）不再重复喊人，但「新问题」一定会重新提示音 + 托盘通知 + 日志。
+                $qCallId = ''
+                if ($activeCallIds.Count -gt 0) { $qCallId = [string]$activeCallIds[0] }
+                if (-not $qCallId) { try { if ($q.callId) { $qCallId = [string]$q.callId } } catch { } }
+                if (-not $qCallId) { try { if ($q.id) { $qCallId = [string]$q.id } } catch { } }
+                $questionKey = $qCallId
+                if (-not $questionKey) { $questionKey = 'q-' + [string]([math]::Abs((Limit-Text $q.question 60).GetHashCode())) }
                 foreach ($field in @('question', 'text', 'prompt', 'title', 'message')) {
                     try {
                         if ($q.$field) { $questionText = [string]$q.$field; break }
@@ -1617,6 +1640,7 @@ Function Get-StateFromHarness {
                     multi   = [bool]$questionMulti
                     kind    = [string]$questionKind
                     approve = (Limit-Text $questionApprove 16)
+                    qkey    = [string]$questionKey
                     since   = [double]$script:sessionWaitSince[$id]
                 }
             } elseif ($script:sessionWaitSince.ContainsKey($id)) {
@@ -1656,6 +1680,7 @@ Function Get-StateFromHarness {
         $questionMultiOut = $false
         $questionKindOut = ''
         $questionApproveOut = ''
+        $questionKeyOut = ''
         $waitingCount = 0
 
         if ($waitingSessions.Count -gt 0) {
@@ -1672,6 +1697,7 @@ Function Get-StateFromHarness {
             if ($primaryWait.ContainsKey('multi')) { $questionMultiOut = [bool]$primaryWait.multi }
             if ($primaryWait.ContainsKey('kind')) { $questionKindOut = [string]$primaryWait.kind }
             if ($primaryWait.ContainsKey('approve')) { $questionApproveOut = [string]$primaryWait.approve }
+            if ($primaryWait.ContainsKey('qkey')) { $questionKeyOut = [string]$primaryWait.qkey }
             $waitingCount = $waitingSessions.Count
             $waitingSeconds = [int](($nowMs - [double]$primaryWait.since) / 1000)
         } elseif ($workingSessions.Count -gt 0) {
@@ -1793,6 +1819,7 @@ Function Get-StateFromHarness {
             questionMulti  = [bool]$questionMultiOut
             questionKind   = $questionKindOut
             questionApprove = $questionApproveOut
+            questionKey    = $questionKeyOut
             detail         = $detail
             progressLines  = $progressLines
         }
@@ -2101,6 +2128,8 @@ function Save-Settings {
             piEnabled = [bool]$state.piEnabled
             # 随机移动：默认关，同样用「字段是否存在」判断（见 Load-Settings）
             wander = [bool]$state.wanderEnabled
+            # 插件自愈（自动补装 DSH 插件）：默认关，同样用「字段是否存在」判断
+            pluginAutoHeal = [bool]$state.pluginAutoHeal
             # 多桌面显示模式：'follow' 跟随所有桌面 / 'fixed' 只留初始桌面 / 'off' 不管理
             vdMode = [string]$state.vdMode
             # 切桌面入场动画样式：off/simple/bounce/run-in/teleport/random（见 $state 注释）
@@ -2204,6 +2233,10 @@ function Load-Settings {
         # 默认关；只有明确存了 true 才开。
         if ($null -ne $saved.wander) {
             $state.wanderEnabled = [bool]$saved.wander
+        }
+        # 插件自愈：同一个坑，同样用「字段是否存在」判断。默认关（零插件模式）。
+        if ($null -ne $saved.pluginAutoHeal) {
+            $state.pluginAutoHeal = [bool]$saved.pluginAutoHeal
         }
         # 多桌面显示：只接受三个合法值，其他（旧配置/手改坏了）保持默认 follow
         if ($null -ne $saved.vdMode) {
@@ -2875,7 +2908,13 @@ function Update-Alerts($snap) {
                 $alertVisible = $true
 
                 # key 里带上源：DSH 与 pi 同时在等时，两边各自喊一次，不会互相吞掉
-                $key = 'waiting:' + $who + ':' + [string]$snap.waitingKind
+                # 【v2.4.14】再带上问题指纹（questionKey）：同一会话连着问两道题时，
+                # 老的 key（只有 waiting:Harness:question）不变 → 第二道题没有提示音、
+                # 没有托盘通知、日志也不记 —— 用户只被提醒第一次。
+                $qKeyPart = ''
+                try { if ($snap.ContainsKey('questionKey') -and $snap.questionKey) { $qKeyPart = [string]$snap.questionKey } } catch { }
+                if ($isQuestion -and -not $qKeyPart -and $who -eq 'pi') { $qKeyPart = 'pi' }
+                $key = 'waiting:' + $who + ':' + [string]$snap.waitingKind + ':' + $qKeyPart
                 if ($state.lastAlertKey -ne $key) {
                     $state.lastAlertKey = $key
                     # 主动喊人：提示音 + 托盘通知（比气泡更显眼）
@@ -3366,6 +3405,23 @@ $miPi.add_Click({
     }
 })
 $menu.Items.Add($miPi) | Out-Null
+
+# DSH 插件自愈开关：开着时启动检测到插件通道没了会自动补装（并提示重启 DSH）。
+# 默认关 —— 零插件模式：进展/提问提示全靠会话投影缓存，装不装插件都不影响。
+# 打开后才会在插件掉线时自动重装（想要「桌宠上直接同意/拒绝」按钮的人用）。
+$miHeal = [System.Windows.Forms.ToolStripMenuItem]::new('DSH 插件自愈（零插件模式可关）')
+$miHeal.Checked = [bool]$state.pluginAutoHeal
+$miHeal.add_Click({
+    try {
+        $state.pluginAutoHeal = -not $state.pluginAutoHeal
+        $miHeal.Checked = $state.pluginAutoHeal
+        Write-Log ('plugin self-heal ' + $(if ($state.pluginAutoHeal) { 'enabled' } else { 'disabled (zero-plugin mode)' }))
+        Save-Settings
+    } catch {
+        Note-TickError 'heal-toggle' $_
+    }
+})
+$menu.Items.Add($miHeal) | Out-Null
 
 # ---------------- 检查更新（**异步**，不阻塞 UI） ----------------
 # 流程：菜单点击 → 起一个后台 runspace 去联网比版本 → 用定时器等它完成
@@ -4214,6 +4270,7 @@ $pollTimer.Add_Tick({
         $state.questionMulti = $false
         $state.questionKind = ''
         $state.questionApprove = ''
+        $state.questionKey = ''
         if ($snap.ContainsKey('waiting')) { $state.waiting = [bool]$snap.waiting }
         if ($snap.ContainsKey('waitingKind') -and $snap.waitingKind) { $state.waitingKind = [string]$snap.waitingKind }
         if ($snap.ContainsKey('waitingSeconds')) { $state.waitingSeconds = [int]$snap.waitingSeconds }
@@ -4224,6 +4281,7 @@ $pollTimer.Add_Tick({
         if ($snap.ContainsKey('questionMulti')) { $state.questionMulti = [bool]$snap.questionMulti }
         if ($snap.ContainsKey('questionKind') -and $snap.questionKind) { $state.questionKind = [string]$snap.questionKind }
         if ($snap.ContainsKey('questionApprove') -and $snap.questionApprove) { $state.questionApprove = [string]$snap.questionApprove }
+        if ($snap.ContainsKey('questionKey') -and $snap.questionKey) { $state.questionKey = [string]$snap.questionKey }
         # 每次都调用 Set-Mode：其内部对“模式未变”会立即返回，
         # 因此既能保证模式变化时立刻切换动画，又不会重复触发。
         # （不能只在 seq 变化时调用：等待确认等模式变化时轮次/步骤可能没变）
@@ -5030,7 +5088,18 @@ try {
 # 用户救回来的钩子在「新版本的启动」这一步。这里 spawn 一个独立进程跑，
 # 失败了最多是「这次没修成」，桌宠主通道（读会话缓存）照常工作，绝不影响使用。
 try {
-    if ($script:updateModuleLoaded -and (Get-Command -Name 'Ensure-PetDshPlugin' -ErrorAction SilentlyContinue)) {
+    # 零插件模式默认跳过：用户明确不装 DSH 插件，桌宠靠会话投影缓存已经能读
+    # 进展与提问提示；自动补装只会把刚卸掉的插件又装回去。想用插件通道的人
+    # 在右键菜单里打开「DSH 插件自愈」即可。
+    $healAllowed = [bool]$state.pluginAutoHeal
+    if (-not $healAllowed) {
+        # 同步给更新模块（含它派出的后台 runspace）：检查更新时也别装插件
+        try { $env:KUNPET_NO_PLUGIN = '1' } catch { }
+        Write-Log 'plugin self-heal: skipped (zero-plugin mode; enable via tray menu)'
+    } else {
+        try { Remove-Item Env:\KUNPET_NO_PLUGIN -ErrorAction SilentlyContinue } catch { }
+    }
+    if ($healAllowed -and $script:updateModuleLoaded -and (Get-Command -Name 'Ensure-PetDshPlugin' -ErrorAction SilentlyContinue)) {
         $healMarker = Join-Path $env:USERPROFILE '.dsh\.kun-pet-plugin-heal'
         $healDue = $true
         if (Test-Path -LiteralPath $healMarker) {

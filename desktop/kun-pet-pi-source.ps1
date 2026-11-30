@@ -116,11 +116,17 @@ $script:piRunningSig = $null
 function Set-PiSourcePaths([string]$sessionsRoot, [string]$stateFile) {
     if ($sessionsRoot) { $script:piSessionsRoot = $sessionsRoot }
     if ($stateFile) { $script:piStateFile = $stateFile }
-    # 路径变了就把解析缓存清掉，避免拿着旧路径的结果继续用
+    # 路径变了就把解析缓存清掉，避免拿着旧路径的结果继续用。
+    # 会话快照的 2s 节流缓存也必须一并清：它存的是旧路径下的聚合结果，
+    # 不清的话换目录后 2 秒内会继续返回上一个目录的快照（测试连续换场景时
+    # 表现为「新场景拿到的还是旧数字」）。
     $script:piDocCache = @{}
     $script:piRunPrev = @{}
     $script:piPrevPaths = @{}
     $script:piSkippedLogged = @{}
+    if (Get-Command -Name 'Set-PiSessionCacheStale' -CommandType Function -ErrorAction SilentlyContinue) {
+        Set-PiSessionCacheStale
+    }
 }
 
 function Set-PiEnabled([bool]$enabled) {
@@ -170,16 +176,48 @@ function Convert-PiTimestamp([string]$ts) {
     } catch { return [int64]0 }
 }
 
+# 去掉任务描述里粘贴的文件路径噪声。
+# 背景：截图/拖拽文件时 pi 会把文件路径写进用户消息文本（如
+# "C:\Users\...\Temp\企业微信截图_xxx.png 当前的规格…帮我优化"），气泡截断到
+# 40 字后几乎全是路径，真正的指令被挤掉 —— 这就是「进展中的任务不明确/像空的」
+# 的直接原因。清完仍有内容就用干净的；清空了（整条只有路径）退回原文兜底。
+function Remove-PiPathNoise([string]$text) {
+    if (-not $text) { return '' }
+    try {
+        $t = $text
+        # 带引号的盘符路径
+        $t = $t -replace '"[A-Za-z]:\\[^"]*"', ' '
+        $t = $t -replace "'[A-Za-z]:\\[^']*'", ' '
+        # 裸盘符路径（一直吃到空白/中文标点；路径含中文文件名也没有空格，同样吃得掉）
+        $t = $t -replace '\b[A-Za-z]:\\[^\s"''，。；、！？）)】\]]*', ' '
+        # UNC 路径
+        $t = $t -replace '\\\\[^\\][^\s"''，。；、！？）)】\]]*\\[^\s"''，。；、！？）)】\]]*', ' '
+        # *nix 绝对路径
+        $t = $t -replace '(?<![A-Za-z0-9])/(tmp|home|Users|var|usr|mnt|media|opt|etc)/[^\s"''，。；、！？）)】\]]*', ' '
+        # 裸附件文件名（常见附件扩展名；刻意不含 md/json/txt，避免误伤正文里的名字）
+        $t = $t -replace '\S+\.(png|jpe?g|webp|gif|bmp|pdf|xlsx?|docx?|pptx?|zip|7z|rar|csv|har|log)\b', ' '
+        $t = $t -replace '\s+', ' '
+        return $t.Trim()
+    } catch { return $text }
+}
+
+# 取文本 → 路径清洗 → 截断。整条洗空时退回原文，保证气泡至少有一行。
+function Clean-PiPrompt([string]$text, [int]$max) {
+    $clean = Remove-PiPathNoise $text
+    if ($clean) { return (Limit-Text $clean $max) }
+    return (Limit-Text $text $max)
+}
+
 # 从 message.content 里取第一段文本：content 既可能是数组（正常消息），
 # 也可能是字符串（system 段）。
 function Get-PiFirstText($content, [int]$max = 200) {
     try {
         if ($null -eq $content) { return '' }
-        if ($content -is [string]) { return (Limit-Text ([string]$content) $max) }
+        if ($content -is [string]) { return (Clean-PiPrompt ([string]$content) $max) }
         foreach ($b in @($content)) {
             if ($null -eq $b) { continue }
             try {
-                if ($b.type -eq 'text' -and $b.text) { return (Limit-Text ([string]$b.text) $max) }
+                if ($b.type -eq 'text' -and $b.text) { return (Clean-PiPrompt ([string]$b.text) $max) }
             } catch { }
         }
     } catch { }
@@ -835,8 +873,14 @@ function Get-StateFromPiSessions {
                 $one = $runningSessions[0]
                 $taskText = [string]$one.prompt
                 $message = '进行中：' + (Limit-Text $taskText 46)
-                $progressLines += ('正在处理：' + (Limit-Text $taskText 40) +
-                                   (' · {0} 轮 / {1} 步' -f [int]$one.turns, [int]$one.steps))
+                # 轮/步只是 256KB 尾部窗口内的计数（长会话里远小于真实总量，
+                # 显示 "1 轮 / 30 步" 反而让人看不懂）；改为展示最近工具，
+                # 这个信息确定可用。任务文本为空时也给出一行有信息量的进展。
+                $line = ''
+                if ($taskText) { $line = '正在处理：' + (Limit-Text $taskText 40) }
+                else { $line = 'pi 任务进行中' }
+                if ($one.tool) { $line += (' · 最近工具 {0}' -f [string]$one.tool) }
+                $progressLines += $line
             } else {
                 $message = '{0} 个 pi 任务进行中' -f $runningCount
                 foreach ($r in $runningSessions) {
@@ -849,7 +893,8 @@ function Get-StateFromPiSessions {
                         $proj = Split-Path -Leaf ([string]$r.cwd)
                         if ($proj) { $line += ('〔' + (Limit-Text $proj 16) + '〕') }
                     }
-                    $line += ('（{0} 轮 / {1} 步）' -f [int]$r.turns, [int]$r.steps)
+                    if ($r.tool) { $line += ('（最近 {0}）' -f [string]$r.tool) }
+                    else { $line += '（进行中）' }
                     $progressLines += $line
                 }
                 # 上限从 3 提到 5：多开 pi 时前 3 条会把后面的窗口全遮掉。
@@ -945,16 +990,61 @@ function Get-StateFromPiExtension {
 
         $waitingKind = $null
         try { if ($resp.waitingKind) { $waitingKind = [string]$resp.waitingKind } } catch { }
+        $modeExt = ''
+        try { $modeExt = [string]$resp.mode } catch { }
+
+        # 任务文本：扩展在 input 事件里发布了 taskText（截 120 字），同样过路径清洗。
+        # 旧代码只认扩展从不发布的 message 字段，taskText 被整个丢弃，
+        # 气泡只能退到「pi 待机中」——这就是扩展通道「进展显示像空的」的原因。
+        $taskTextExt = ''
+        try { $taskTextExt = [string]$resp.taskText } catch { }
+        if ($taskTextExt) {
+            $cleanT = Remove-PiPathNoise $taskTextExt
+            if ($cleanT) { $taskTextExt = $cleanT }
+        }
+
+        $lastToolExt = $null
+        try { if ($resp.lastTool) { $lastToolExt = [string]$resp.lastTool } } catch { }
+        $turnsExt = 0
+        $stepsExt = 0
+        try { if ($resp.turns) { $turnsExt = [int]$resp.turns } } catch { }
+        try { if ($resp.steps) { $stepsExt = [int]$resp.steps } } catch { }
+
         $msg = ''
         try { $msg = [string]$resp.message } catch { }
         if (-not $msg) {
-            if ($resp.waiting) { $msg = 'pi 正在等你确认' } else { $msg = 'pi 待机中' }
+            if ($resp.waiting) { $msg = 'pi 正在等你确认' }
+            elseif ($taskTextExt -and ($modeExt -eq 'working' -or $modeExt -eq 'review')) {
+                $msg = '进行中：' + (Limit-Text $taskTextExt 46)
+            }
+            else {
+                switch ($modeExt) {
+                    'working'     { $msg = 'pi 任务进行中' }
+                    'review'      { $msg = 'pi 思考中' }
+                    'celebrating' { $msg = 'pi 刚完成一轮' }
+                    'failed'      { $msg = 'pi 出错了' }
+                    default       { $msg = 'pi 待机中' }
+                }
+            }
         }
         $approvals = @()
         try { if ($resp.pendingApprovals) { $approvals = @($resp.pendingApprovals) } } catch { }
 
-        $lastToolExt = $null
-        if ($resp.lastTool) { $lastToolExt = [string]$resp.lastTool }
+        # 进展行：等待时给问题标题；干活时给「任务 + 最近工具 + 累计轮步」
+        # （扩展的 turns/steps 是从会话开始累计的，比尾部窗口计数可靠）。
+        $extLines = @()
+        if ($resp.waiting) {
+            $wt = ''
+            try { $wt = [string]$resp.waitingTitle } catch { }
+            if ($wt) { $extLines = @($wt) } else { $extLines = @($msg) }
+        } elseif ($modeExt -eq 'working' -or $modeExt -eq 'review') {
+            if ($taskTextExt) { $extLines = @('正在处理：' + (Limit-Text $taskTextExt 40)) }
+            else { $extLines = @('pi 任务进行中') }
+            $bits = @()
+            if ($lastToolExt) { $bits += ('最近工具 {0}' -f $lastToolExt) }
+            if ($turnsExt -gt 0 -or $stepsExt -gt 0) { $bits += ('{0} 轮 / {1} 步' -f $turnsExt, $stepsExt) }
+            if ($bits.Count -gt 0) { $extLines = @([string]$extLines[0] + ' · ' + ($bits -join ' · ')) }
+        } else { $extLines = @($msg) }
         $modelExt = $null
         if ($resp.model) { $modelExt = [string]$resp.model }
         $providerExt = $null
@@ -966,7 +1056,7 @@ function Get-StateFromPiExtension {
             source         = 'pi'
             agentSource    = 'pi'
             message        = $msg
-            progressLines  = @($msg)
+            progressLines  = @($extLines)
             waiting        = [bool]$resp.waiting
             waitingKind    = $waitingKind
             waitingCount   = [int]$resp.waitingCount
@@ -977,7 +1067,7 @@ function Get-StateFromPiExtension {
             lastSummary    = [string]$resp.lastSummary
             completedAt    = [double]$resp.completedAt
             failureCount   = [int]$resp.failureCount
-            taskText       = ''
+            taskText       = (Limit-Text $taskTextExt 60)
             questionText   = [string]$resp.waitingTitle
             piModel        = $modelExt
             piProvider     = $providerExt
@@ -1043,11 +1133,19 @@ function Get-StateFromPi {
             if (-not $ext.piProvider -and $ses.piProvider) { $ext.piProvider = $ses.piProvider }
             return $ext
         }
-        # 扩展说闲着但会话正在跑 → 以会话为准（扩展可能还没收到事件）
+        # 会话正在跑：进展行以会话通道为准（它才有逐任务明细），但模型与
+        # 轮次/步数以扩展为权威 —— 扩展从会话开始累计，会话通道只统计
+        # 256KB 尾部窗口（「明明 58 轮却显示 1 轮」就是窗口计数造成的）。
+        # 旧代码把扩展的值写进 $ext 却 return $ses，等于白写（死代码）。
         if ($ses.runningAgents -gt 0) {
-            foreach ($k in @('piModel', 'piProvider', 'piTurns', 'piSteps', 'piTokens', 'piCostTotal')) {
-                if ($ses.ContainsKey($k) -and ($null -eq $ext[$k] -or $ext[$k] -eq 0)) { $ext[$k] = $ses[$k] }
-            }
+            if ($ext.piTurns)     { $ses.piTurns    = [int]$ext.piTurns }
+            if ($ext.piSteps)     { $ses.piSteps    = [int]$ext.piSteps }
+            if ($ext.piTokens)    { $ses.piTokens   = [int]$ext.piTokens }
+            if ($ext.piCostTotal) { $ses.piCostTotal = [double]$ext.piCostTotal }
+            if ($ext.piModel)     { $ses.piModel    = [string]$ext.piModel }
+            if ($ext.piProvider)  { $ses.piProvider = [string]$ext.piProvider }
+            # 会话通道没拿到任务文本时（提示词落在尾部窗口之外），借扩展的 taskText
+            if (-not $ses.taskText -and $ext.taskText) { $ses.taskText = [string]$ext.taskText }
             return $ses
         }
         # 会话刚有完成事件而扩展还没标记 → 用会话的完成信息
