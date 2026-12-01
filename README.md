@@ -227,6 +227,28 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -RemoveAsset
 判定是纯函数 `Resolve-BubbleVisibility`（在 `desktop/kun-pet-ui.ps1` 里），
 `tests/test-notice.ps1` 直接测它。
 
+### 重置位置：回到画面中心 / 右下角（v2.4.15）
+
+小宠被拖出屏幕外、换了分辨率、拔掉副屏、或者跟着虚拟桌面跑到别的桌面之后，
+右键 **重置位置** 两下就能叫回来：
+
+| 菜单项 | 落点 |
+|---|---|
+| **回到画面中心** | 窗口中心 = **鼠标所在那块屏**的工作区中心 |
+| **回到右下角** | 贴右下角，留 24px 边距（按真实窗口尺寸算，不是写死 260×320） |
+
+- 目标工作区取「鼠标所在那块屏」（已扣任务栏；单屏自然退化主屏，副屏在主屏左侧那种负坐标也照常）；
+- 坐标走物理像素（`WinForms Screen` + `SetWindowPos`），落位后按窗口 DPI 反推 DIP 写回
+  `Left/Top` —— 与拖拽落点同一套换算，125% / 150% 下不会偏；
+- 落位前清拖拽 / 单击判定 / 切桌面入场动画残留，并把「到处跑」的目标点清零（900ms 静止期，
+  否则刚放好它立刻朝旧目标冲过去）；落位后对齐尺寸基准并写进 `kun-pet-settings.json`；
+- 小宠在别的虚拟桌面时先搬到当前桌面；`fixed` 模式连锚点一起改到当前桌面，
+  否则下一轮轮询又把它拽回旧桌面。
+
+几何是纯函数 `Get-ResetPos`（`desktop/kun-pet-wander.ps1`），`desktop/tests/test-position.ps1`
+第 9 节测它（20 项）；端到端由 `desktop/tests/test-reset-live.ps1` 覆盖 ——
+把窗口搬到 (60000,60000) 模拟跑丢，再在桌宠进程内调用真实的 `Reset-PetPosition`，读回窗口矩形核对落点。
+
 ### 气泡配色可改（v2.4.8）
 
 信息框（气泡）的颜色可以换。右键菜单 **「气泡配色」**：
