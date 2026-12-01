@@ -160,5 +160,56 @@ CheckTrue '自己走路时不改气泡/提示（避免 SizeToContent 每秒卡�
 CheckTrue '自己走路时跳过轮询 IO（避免 500ms 顿一下）' (-not [bool]$plan.poll)
 
 Write-Host ""
+Write-Host "=== 9. 重置位置：画面中心 / 右下角（Get-ResetPos）===" -ForegroundColor Cyan
+# 场景：小宠被拖出屏幕外、换了分辨率、拔了副屏 —— 右键菜单「重置位置」要把它放回来。
+# 旧实现是 `Left = WorkArea.Right - 260`：写死窗口尺寸、只认主屏。
+$wa = @{ Left = 0.0; Top = 0.0; Right = 1920.0; Bottom = 1080.0 }
+$rw = 240.0; $rh = 320.0
+
+$r = Get-ResetPos $wa $rw $rh 'center' 24.0
+CheckNear '画面中心：x 居中（(1920-240)/2）' $r.x 840.0
+CheckNear '画面中心：y 居中（(1080-320)/2）' $r.y 380.0
+
+$r = Get-ResetPos $wa $rw $rh 'bottom-right' 24.0
+CheckNear '右下角：贴右边留 24 白' $r.x (1920.0 - 240.0 - 24.0)
+CheckNear '右下角：贴底边留 24 白' $r.y (1080.0 - 320.0 - 24.0)
+
+$r = Get-ResetPos $wa $rw $rh
+CheckNear '默认就是画面中心 x' $r.x 840.0
+CheckNear '默认就是画面中心 y' $r.y 380.0
+
+$r = Get-ResetPos $wa $rw $rh '不认识的模式' 24.0
+CheckNear '非法模式按 center 处理 x' $r.x 840.0
+CheckNear '非法模式按 center 处理 y' $r.y 380.0
+
+# 副屏在主屏左侧时 Left/Top 是负数：落点必须跟着负坐标走，不能回 0
+$waNeg = @{ Left = -1920.0; Top = -200.0; Right = 0.0; Bottom = 880.0 }
+$r = Get-ResetPos $waNeg $rw $rh 'center' 24.0
+CheckNear '副屏（负坐标）中心 x' $r.x (-1920.0 + ((0.0 - 240.0 + 1920.0) / 2.0))
+CheckNear '副屏（负坐标）中心 y' $r.y (-200.0 + ((880.0 - 320.0 + 200.0) / 2.0))
+$r = Get-ResetPos $waNeg $rw $rh 'bottom-right' 24.0
+CheckNear '副屏右下角 x' $r.x (0.0 - 240.0 - 24.0)
+CheckNear '副屏右下角 y' $r.y (880.0 - 320.0 - 24.0)
+
+# 留白比可用空间还大：不能推成负数坐标（否则又是「跑出屏幕」）
+$tiny = @{ Left = 0.0; Top = 0.0; Right = 200.0; Bottom = 150.0 }
+$r = Get-ResetPos $tiny $rw $rh 'bottom-right' 999.0
+CheckNear '留白过大 → x 贴 Left（不越界）' $r.x 0.0
+CheckNear '留白过大 → y 贴 Top（不越界）' $r.y 0.0
+
+# 窗口比屏还大：贴左上角，不产生负坐标 / NaN
+$r = Get-ResetPos $tiny 400.0 300.0 'center' 24.0
+CheckNear '窗口比屏大 → 中心退化到 Left' $r.x 0.0
+CheckNear '窗口比屏大 → 中心退化到 Top' $r.y 0.0
+$r = Get-ResetPos $tiny 400.0 300.0 'bottom-right' 24.0
+CheckNear '窗口比屏大 → 右下角退化到 Left' $r.x 0.0
+CheckNear '窗口比屏大 → 右下角退化到 Top' $r.y 0.0
+
+# NaN 留白属于坏输入：按 0 处理，而不是让整个重置变成 NaN（窗口会消失）
+$r = Get-ResetPos $wa $rw $rh 'bottom-right' ([double]::NaN)
+CheckNear 'NaN 留白 → 按 0 处理 x' $r.x (1920.0 - 240.0)
+CheckNear 'NaN 留白 → 按 0 处理 y' $r.y (1080.0 - 320.0)
+
+Write-Host ""
 if ($script:fail -eq 0) { Write-Host ("全部通过：{0} 项" -f $script:pass) -ForegroundColor Green; exit 0 }
 else { Write-Host ("失败 {0} 项 / 通过 {1} 项" -f $script:fail, $script:pass) -ForegroundColor Red; exit 1 }

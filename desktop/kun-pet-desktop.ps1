@@ -63,7 +63,7 @@ $Config = @{
     Scale       = 0.62
     # 当前版本（检查更新时与远端的 version.json 比较）。
     # 这里写死一份「兜底值」：读不到 version.json 时也能正常判断。
-    Version     = '2.4.14'
+    Version     = '2.4.15'
     # 更新源与仓库（检查更新用）
     UpdateRawBase = 'https://raw.githubusercontent.com/ddldydd/kun-desktop-pet/main'
     RepoUrl       = 'https://github.com/ddldydd/kun-desktop-pet'
@@ -3722,14 +3722,162 @@ $miThrough.add_Click({
 })
 $menu.Items.Add($miThrough) | Out-Null
 
-$miReset = [System.Windows.Forms.ToolStripMenuItem]::new('重置位置')
-$miReset.add_Click({
+# ---------------- 重置位置（小宠跑丢了怎么找回来） ----------------
+# 旧实现只有一句 `$window.Left = $wa2.Right - 260`：写死 260×320 的窗口尺寸、只认主屏
+# WorkArea、不搬虚拟桌面、不清拖拽/走路状态。于是真正的「跑丢」场景一个都救不回来：
+#   · 副屏 / 竖屏 / 高 DPI：算出来的点可能还在屏幕外；
+#   · 窗口是 SizeToContent，尺寸一变 260×320 就不对，右下角会露出去或离边缘老远；
+#   · 小宠在别的虚拟桌面：位置是改对了，可你眼前这块屏上依然什么都没有；
+#   · 走路（到处跑）开着：刚放好它立刻朝旧目标走过去，看着像「又跑了」。
+#
+# 现在的做法：
+#   1) 目标工作区优先取**鼠标所在那块屏**（用户找宠物时眼睛/鼠标就在那块屏上），
+#      单屏时退化成主屏；坐标走物理像素 + SetWindowPos，落位精确；
+#   2) 落点交给模块里的纯函数 Get-ResetPos（center / bottom-right），可单测；
+#   3) 落位后清掉拖拽/走路/入场动画残留，重新对齐尺寸基准，再持久化；
+#   4) 如果小宠在别的虚拟桌面，顺手搬到当前桌面（fixed 模式连锚点一起改），
+#      否则「重置」完还是看不见它。
+function Get-ResetWorkAreaPx {
+    # 目标工作区（物理像素，已扣掉任务栏）。拿不到就用主屏工作区兜底。
     try {
-        $wa2 = [System.Windows.SystemParameters]::WorkArea
-        $window.Left = $wa2.Right - 260
-        $window.Top  = $wa2.Bottom - 320
+        $scr = $null
+        try { $scr = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Cursor]::Position) } catch { }
+        if ($null -eq $scr) { try { $scr = [System.Windows.Forms.Screen]::PrimaryScreen } catch { } }
+        if ($null -ne $scr) {
+            $r = $scr.WorkingArea
+            if ($r.Width -gt 0 -and $r.Height -gt 0) {
+                return @{ Left = [double]$r.Left; Top = [double]$r.Top; Right = [double]$r.Right; Bottom = [double]$r.Bottom }
+            }
+        }
     } catch { }
-})
+    # 兜底：SystemParameters.WorkArea 是 DIP，按窗口 DPI 折回像素（与拖拽同一套换算）
+    $wa = [System.Windows.SystemParameters]::WorkArea
+    $dpi = 1.0
+    try { $dpi = Get-WindowDpiScale $window } catch { }
+    if ($dpi -le 0) { $dpi = 1.0 }
+    return @{
+        Left   = ([double]$wa.Left * $dpi)
+        Top    = ([double]$wa.Top * $dpi)
+        Right  = ([double]$wa.Right * $dpi)
+        Bottom = ([double]$wa.Bottom * $dpi)
+    }
+}
+
+function Reset-PetPosition([string]$mode = 'center') {
+    try {
+        if ($null -eq $window) { return }
+        if ($mode -ne 'bottom-right') { $mode = 'center' }
+
+        # 1) 先放开一切「正在动」的状态，否则落位会被它们立刻改回去
+        $script:dragStart = $null
+        $state.dragging = $false
+        $state.menuOpen = $false
+        $script:clickPending = $false
+        try { $script:clickTimer.Stop() } catch { }
+        Stop-VdEnterWindowAnim
+        $state.wanderTargetX = $null
+        $state.wanderTargetY = $null
+        $state.wanderLastDir = 'idle'
+        # 给一小段静止期：走路开着时它不会立刻朝旧目标冲出去
+        $state.wanderRestUntil = (Get-Date).AddMilliseconds(900)
+
+        $hwnd = [IntPtr]::Zero
+        try { $hwnd = ([System.Windows.Interop.WindowInteropHelper]::new($window)).Handle } catch { }
+        $dpi = 1.0
+        try { $dpi = Get-WindowDpiScale $window } catch { }
+        if ($dpi -le 0) { $dpi = 1.0 }
+
+        # 2) 真实窗口尺寸（像素）：优先问 Win32，问不到才用 WPF 的 DIP × DPI
+        $pxW = 0.0; $pxH = 0.0
+        if ($hwnd -ne [IntPtr]::Zero -and [bool]$script:windowDragAvailable) {
+            try {
+                $rc = New-Object KunPet.DragRect
+                if ([KunPet.WindowDrag]::GetWindowRect($hwnd, [ref]$rc)) {
+                    $pxW = [double]($rc.Right - $rc.Left)
+                    $pxH = [double]($rc.Bottom - $rc.Top)
+                }
+            } catch { }
+        }
+        if ($pxW -le 0 -or $pxH -le 0) {
+            $pxW = [double]$window.ActualWidth * $dpi
+            $pxH = [double]$window.ActualHeight * $dpi
+        }
+        if ($pxW -le 0) { $pxW = 240.0 }
+        if ($pxH -le 0) { $pxH = 240.0 }
+
+        # 3) 落点（像素）
+        $wa = Get-ResetWorkAreaPx
+        $p = Get-ResetPos $wa $pxW $pxH $mode 24.0
+        $tx = [int][math]::Round([double]$p.x)
+        $ty = [int][math]::Round([double]$p.y)
+
+        # 4) 落位：SetWindowPos 一次到位（像素精确）；不可用时退回 WPF 的 DIP
+        $placed = $false
+        if ($hwnd -ne [IntPtr]::Zero -and [bool]$script:windowDragAvailable) {
+            try { $placed = [KunPet.WindowDrag]::MoveTo($hwnd, $tx, $ty) } catch { $placed = $false }
+        }
+        $script:syncingSize = $true
+        try {
+            if ($placed) {
+                # 从真实窗口矩形反推 DIP，保证 Left/Top 与画面一致（不然下次保存的位置是错的）
+                $rc2 = New-Object KunPet.DragRect
+                if ([KunPet.WindowDrag]::GetWindowRect($hwnd, [ref]$rc2)) {
+                    $window.Left = (Convert-PxToDip ([double]$rc2.Left) $dpi)
+                    $window.Top  = (Convert-PxToDip ([double]$rc2.Top) $dpi)
+                }
+            } else {
+                $window.Left = ($tx / $dpi)
+                $window.Top  = ($ty / $dpi)
+            }
+        } finally {
+            $script:syncingSize = $false
+        }
+
+        # 5) 尺寸基准对齐：不对齐的话，下一次气泡变长会按旧尺寸重锚，把小宠又推开
+        $script:winW = [double]$window.ActualWidth
+        $script:winH = [double]$window.ActualHeight
+        $script:pendingPosW = 0.0
+        $script:pendingPosH = 0.0
+        # 重新抢一次置顶：找它的时候最怕被别的置顶/全屏窗口压住
+        try { $window.Topmost = $false; $window.Topmost = $true } catch { }
+
+        # 6) 虚拟桌面：小宠可能正躺在别的桌面，不搬过来 = 重置了也看不见
+        $vdMoved = $false
+        if ([bool]$script:vdeskInteropAvailable -and $hwnd -ne [IntPtr]::Zero) {
+            try {
+                if (-not [KunPet.VDesk]::IsOnCurrent($hwnd)) {
+                    $cur = [KunPet.VDesk]::CurrentDesktopId()
+                    if ($cur -and [KunPet.VDesk]::MoveTo($hwnd, $cur)) {
+                        $vdMoved = $true
+                        $script:vdLastGood = $cur
+                        # fixed 模式：锚点跟着改到当前桌面，否则下一轮轮询又把它拽回旧桌面
+                        if ([string]$state.vdMode -eq 'fixed') { $script:vdFixedGuid = $cur }
+                        Play-DesktopEnterAnimation
+                    }
+                }
+            } catch { }
+        }
+
+        Save-Settings
+        $label = '画面中心'
+        if ($mode -eq 'bottom-right') { $label = '右下角' }
+        Show-Notice ('已回到' + $label) 4
+        Write-Log ('reset position: mode={0} px=({1},{2}) size={3}x{4} dpi={5} vdMoved={6}' -f
+                   $mode, $tx, $ty, [math]::Round($pxW), [math]::Round($pxH), $dpi, $vdMoved)
+    } catch {
+        Note-TickError 'reset-pos' $_
+    }
+}
+
+# 子菜单两项：回到画面中心 / 回到右下角。
+# 不做「父项点一下就是某个动作」——带下拉的项被点时下拉会同时展开，一次点击两件事反而别扭。
+$miReset = [System.Windows.Forms.ToolStripMenuItem]::new('重置位置')
+$miResetCenter = [System.Windows.Forms.ToolStripMenuItem]::new('回到画面中心')
+$miResetCenter.add_Click({ try { Reset-PetPosition 'center' } catch { Note-TickError 'reset-center' $_ } })
+$miReset.DropDownItems.Add($miResetCenter) | Out-Null
+$miResetCorner = [System.Windows.Forms.ToolStripMenuItem]::new('回到右下角')
+$miResetCorner.add_Click({ try { Reset-PetPosition 'bottom-right' } catch { Note-TickError 'reset-corner' $_ } })
+$miReset.DropDownItems.Add($miResetCorner) | Out-Null
 $menu.Items.Add($miReset) | Out-Null
 
 # 「修复卡住状态」：万一交互状态卡死（拖拽/菜单残留导致点不动、气泡不更新），

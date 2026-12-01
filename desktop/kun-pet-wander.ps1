@@ -112,6 +112,43 @@ function Get-WanderClamped($wa, [double]$winW, [double]$winH, [double]$x, [doubl
     return @{ x = $cx; y = $cy }
 }
 
+# 重置位置：小宠跑丢（拖出屏幕外 / 换分辨率 / 拔了副屏 / 跑到别的虚拟桌面）之后，
+# 「该把它放回哪儿」的落点计算。纯几何，和别的函数一样能脱离 WPF 自测
+# （tests/test-position.ps1 第 9 节）。
+#
+#   $wa     ：目标工作区（@{Left;Top;Right;Bottom}；DIP 或像素都行，只要和 $winW/$winH 同单位）
+#   $winW/H ：窗口尺寸。**必须传真实尺寸**：窗口是 SizeToContent，按固定 260×320 猜的话，
+#             「右下角」会离屏幕边缘差出一大截（旧实现就是这么写死的）。
+#   $mode   ：'center' 画面中心（默认）/ 'bottom-right' 右下角
+#   $marginPx：右下角与工作区边缘的留白（与 $wa 同单位）
+#
+# 返回 @{ x; y }，**保证完整落在工作区内**；窗口比工作区还大时贴左上角（不产生负坐标/NaN）。
+function Get-ResetPos($wa, [double]$winW, [double]$winH, [string]$mode = 'center', [double]$marginPx = 24.0) {
+    $minX = [double]$wa.Left
+    $minY = [double]$wa.Top
+    $maxX = [double]$wa.Right - $winW
+    $maxY = [double]$wa.Bottom - $winH
+    if ($maxX -lt $minX) { $maxX = $minX }
+    if ($maxY -lt $minY) { $maxY = $minY }
+
+    if ($mode -eq 'bottom-right') {
+        $m = $marginPx
+        if ([double]::IsNaN($m) -or [double]::IsInfinity($m) -or $m -lt 0) { $m = 0.0 }
+        $x = $maxX - $m
+        $y = $maxY - $m
+        # 留白不能把窗口推出左边/上边（小屏 + 大留白时）
+        if ($x -lt $minX) { $x = $minX }
+        if ($y -lt $minY) { $y = $minY }
+        return @{ x = [double]$x; y = [double]$y }
+    }
+
+    # center：窗口左上角取「可移动范围的中点」—— 结果就是窗口中心 = 工作区中心
+    return @{
+        x = [double]($minX + (($maxX - $minX) / 2.0))
+        y = [double]($minY + (($maxY - $minY) / 2.0))
+    }
+}
+
 # 这一帧到底允不允许移动？
 #
 # **放在模块里**（而不是内联在 Update-Wander）是为了能被自测直接调用 ——
