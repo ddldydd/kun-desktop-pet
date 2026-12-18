@@ -63,7 +63,7 @@ $Config = @{
     Scale       = 0.62
     # 当前版本（检查更新时与远端的 version.json 比较）。
     # 这里写死一份「兜底值」：读不到 version.json 时也能正常判断。
-    Version     = '2.4.15'
+    Version     = '2.4.16'
     # 更新源与仓库（检查更新用）
     UpdateRawBase = 'https://raw.githubusercontent.com/ddldydd/kun-desktop-pet/main'
     RepoUrl       = 'https://github.com/ddldydd/kun-desktop-pet'
@@ -763,7 +763,7 @@ $state = [hashtable]::Synchronized(@{
     #   'off'      无过渡，直接出现
     #   'simple'   简约淡入（淡入+上浮+微放大）
     #   'bounce'   弹跳出场（默认：缩放带回弹，像 Q 弹地蹦出来）
-    #   'run-in'   跑场入场（从较近的屏幕边缘跑进来，配走路动画）
+    #   'run-in'   跑场入场（在窗口内从侧边小跑进来，配走路动画；不越出桌面）
     #   'drop'     空降落地（从上方 1.2 个身位落下，BounceEase 落地弹两下）
     #   'teleport' 传送闪现（关键帧闪烁 + 冲出）
     #   'random'   每次随机挑一个（不含 off）
@@ -1322,7 +1322,7 @@ if (-not (Get-Command -Name 'Get-DragWindowPos' -CommandType Function -ErrorActi
         [double]$startLeft, [double]$startTop,
         [double]$deltaPxX, [double]$deltaPxY,
         [double]$scale,
-        $bounds, [double]$winW, [double]$winH, [double]$keepPx = 40.0
+        $bounds, [double]$winW, [double]$winH, [double]$keepPx = 0.0
     ) {
         $dx = Convert-PxToDip $deltaPxX $scale
         $dy = Convert-PxToDip $deltaPxY $scale
@@ -2177,6 +2177,126 @@ function Get-WindowDpiScale($w) {
     return 1.0
 }
 
+# ---------------- 桌面边界约束（所有位置变化共用） ----------------
+# 坐标约定与拖拽一致：WinForms Screen / GetWindowRect / SetWindowPos 是物理像素；
+# WPF 的 Left/Top/ActualWidth/ActualHeight 是 DIP。运行时护栏统一用物理像素判断和落位，
+# 因此换分辨率、拔副屏、任务栏换边、跨不同 DPI 的显示器时，最终矩形仍然可验证。
+function Get-PetWorkAreasPx {
+    $out = New-Object System.Collections.ArrayList
+    try {
+        foreach ($scr in [System.Windows.Forms.Screen]::AllScreens) {
+            $r = $scr.WorkingArea
+            if ($r.Width -gt 0 -and $r.Height -gt 0) {
+                [void]$out.Add(@{
+                    Left = [double]$r.Left; Top = [double]$r.Top
+                    Right = [double]$r.Right; Bottom = [double]$r.Bottom
+                    Primary = [bool]$scr.Primary; Device = [string]$scr.DeviceName
+                })
+            }
+        }
+    } catch { }
+    return @($out)
+}
+
+function Convert-PetAreaToDip($area, [double]$dpi) {
+    if ($null -eq $area) { return $null }
+    if ($dpi -le 0 -or [double]::IsNaN($dpi) -or [double]::IsInfinity($dpi)) { $dpi = 1.0 }
+    return @{
+        Left = ([double]$area.Left / $dpi); Top = ([double]$area.Top / $dpi)
+        Right = ([double]$area.Right / $dpi); Bottom = ([double]$area.Bottom / $dpi)
+        Primary = [bool]$area.Primary; Device = [string]$area.Device
+    }
+}
+
+# 每个物理工作区换算成当前窗口 DPI 下的逻辑坐标；供 WPF 侧的移动/尺寸重排使用。
+function Get-PetWorkAreasDip([double]$dpi = 1.0) {
+    $out = New-Object System.Collections.ArrayList
+    foreach ($a in @(Get-PetWorkAreasPx)) {
+        [void]$out.Add((Convert-PetAreaToDip $a $dpi))
+    }
+    return @($out)
+}
+
+function Get-PetWorkAreasDipAtPx([double]$px, [double]$py, [double]$dpi = 1.0) {
+    try {
+        $pt = [System.Drawing.Point]::new([int][math]::Round($px), [int][math]::Round($py))
+        $scr = [System.Windows.Forms.Screen]::FromPoint($pt)
+        $r = $scr.WorkingArea
+        $one = @{ Left = [double]$r.Left; Top = [double]$r.Top; Right = [double]$r.Right; Bottom = [double]$r.Bottom; Primary = [bool]$scr.Primary; Device = [string]$scr.DeviceName }
+        return @((Convert-PetAreaToDip $one $dpi))
+    } catch { return @() }
+}
+
+$script:petBoundsCorrectionCount = 0
+$script:petBoundsLastLogAt = [datetime]::MinValue
+
+# 硬约束：只要窗口还在运行，它的实际矩形就必须完整落在某块屏的工作区内。
+# 这是兜底而不是某一条路径的补丁：拖拽、随机走动、气泡改尺寸、缩放、改分辨率、
+# 拔副屏、外部程序挪窗，任何一条路径把 HWND 挪出去，最多一个护栏周期就会拉回。
+function Protect-PetWindowPosition {
+    try {
+        if ($null -eq $window) { return $false }
+        if (-not [bool]$script:windowDragAvailable) { return $false }
+        $hwnd = [System.Windows.Interop.WindowInteropHelper]::new($window).Handle
+        if ($hwnd -eq [IntPtr]::Zero) { return $false }
+        $rc = New-Object KunPet.DragRect
+        if (-not [KunPet.WindowDrag]::GetWindowRect($hwnd, [ref]$rc)) { return $false }
+        $pw = [double]($rc.Right - $rc.Left)
+        $ph = [double]($rc.Bottom - $rc.Top)
+        if ($pw -le 0 -or $ph -le 0) { return $false }
+
+        $areas = @(Get-PetWorkAreasPx)
+        if ($areas.Count -eq 0) { return $false }
+        $g = Get-PetContainedPos $areas $pw $ph ([double]$rc.Left) ([double]$rc.Top)
+        if ($null -eq $g -or $null -eq $g.area) { return $false }
+        $dpi = Get-WindowDpiScale $window
+        if ($dpi -le 0) { $dpi = 1.0 }
+        # 极端情况（很小的工作区 + 300% 大小 / 很长气泡）下窗口本身可能比工作区还大。
+        # 只夹左上角仍会溢出，因此把布局的最大宽高同步限制到当前工作区；
+        # 正常大小完全不受影响，换到更大的屏后上限自动放宽。
+        try {
+            $limW = ([double]$g.area.Right - [double]$g.area.Left) / $dpi
+            $limH = ([double]$g.area.Bottom - [double]$g.area.Top) / $dpi
+            if ($limW -gt 0 -and [math]::Abs([double]$window.MaxWidth - $limW) -gt 0.5) { $window.MaxWidth = $limW }
+            if ($limH -gt 0 -and [math]::Abs([double]$window.MaxHeight - $limH) -gt 0.5) { $window.MaxHeight = $limH }
+        } catch { }
+        $tx = [int][math]::Round([double]$g.x)
+        $ty = [int][math]::Round([double]$g.y)
+        if ($tx -eq [int]$rc.Left -and $ty -eq [int]$rc.Top) { return $false }
+
+        if (-not [KunPet.WindowDrag]::MoveTo($hwnd, $tx, $ty)) { return $false }
+        # 从落位后的真实矩形反推 WPF 的 DIP，避免 Left/Top 留着旧值：
+        # 否则下一次 SizeChanged 的基准锚定会按旧坐标重算，又把它推出去。
+        $rc2 = New-Object KunPet.DragRect
+        if ([KunPet.WindowDrag]::GetWindowRect($hwnd, [ref]$rc2)) {
+            $nl = Convert-PxToDip ([double]$rc2.Left) $dpi
+            $nt = Convert-PxToDip ([double]$rc2.Top) $dpi
+            $script:syncingSize = $true
+            try {
+                if ([math]::Abs([double]$window.Left - $nl) -gt 0.01) { $window.Left = $nl }
+                if ([math]::Abs([double]$window.Top - $nt) -gt 0.01) { $window.Top = $nt }
+            } finally {
+                $script:syncingSize = $false
+            }
+            $script:winW = [double]$window.ActualWidth
+            $script:winH = [double]$window.ActualHeight
+        }
+        $script:petBoundsCorrectionCount++
+        $now = Get-Date
+        if (($now - $script:petBoundsLastLogAt).TotalMilliseconds -ge 1000) {
+            $script:petBoundsLastLogAt = $now
+            $dev = ''
+            try { $dev = [string]$g.area.Device } catch { }
+            Write-Log ('bounds guard: ({0},{1}) {2}x{3} -> ({4},{5}) area={6} fits={7} count={8}' -f
+                $rc.Left, $rc.Top, ($rc.Right - $rc.Left), ($rc.Bottom - $rc.Top), $rc2.Left, $rc2.Top, $dev, [bool]$g.fits, $script:petBoundsCorrectionCount)
+        }
+        return $true
+    } catch {
+        try { Note-TickError 'bounds-guard' $_ } catch { }
+        return $false
+    }
+}
+
 function Load-Settings {
     try {
         if (-not (Test-Path $script:settingsFile)) { return }
@@ -2271,19 +2391,23 @@ function Load-Settings {
         }
         if ($null -ne $saved.posLeft -and $null -ne $saved.posTop) {
             try {
-                $vs = Get-VirtualScreenBounds
                 $cw = 120.0
                 $ch = 120.0
                 if ($null -ne $saved.posW -and [double]$saved.posW -gt 0) { $cw = [double]$saved.posW }
                 if ($null -ne $saved.posH -and [double]$saved.posH -gt 0) { $ch = [double]$saved.posH }
-                $c = Get-ClampedPos $vs $cw $ch ([double]$saved.posLeft) ([double]$saved.posTop) 0.0
+                $dpi = Get-WindowDpiScale $window
+                $areas = @(Get-PetWorkAreasDip $dpi)
+                $c = Get-PetContainedPos $areas $cw $ch ([double]$saved.posLeft) ([double]$saved.posTop)
+                if ($null -eq $c -or $null -eq $c.area) { throw 'no usable desktop work area' }
                 $window.Left = $c.x
                 $window.Top = $c.y
                 if ($null -ne $saved.posW) { $script:pendingPosW = [double]$saved.posW }
                 if ($null -ne $saved.posH) { $script:pendingPosH = [double]$saved.posH }
             } catch {
-                $window.Left = [double]$saved.posLeft
-                $window.Top = [double]$saved.posTop
+                # 坏坐标不直接写回窗口；等窗口完成布局后由尺寸锚定/护栏放回可用桌面。
+                $wa = [System.Windows.SystemParameters]::WorkArea
+                $window.Left = [math]::Max([double]$wa.Left, [double]$wa.Right - 260.0)
+                $window.Top = [math]::Max([double]$wa.Top, [double]$wa.Bottom - 320.0)
                 if ($null -ne $saved.posW) { $script:pendingPosW = [double]$saved.posW }
                 if ($null -ne $saved.posH) { $script:pendingPosH = [double]$saved.posH }
             }
@@ -2339,8 +2463,8 @@ $script:enterAnimCount = 0
 # 「屏幕停稳 → 小宠上场」是一个完整的节拍，动效这才看得见。
 $script:vdEnterDelayMs = 260
 
-# run-in / drop 样式会真实移动窗口位置，期间 wander 步进与 SizeChanged 重锚定都必须让路，
-# 否则走路步进/底边重锚会把窗口往回拽，两股力打架画面会抖。
+# run-in / drop 现在只动窗口内的内容层（enterOffset），不再改 Window.Left/Top。
+# busy 窗口仍用于让 wander 步进暂停片刻，避免切桌面入场时它已经走开。
 # 用时间戳而不是动画 Completed 事件：动画可能被下一次 BeginAnimation 打断而永远不触发
 # Completed，时间戳到点自动失效，不存在「卡死在 busy」的可能。
 $script:vdEnterBusyUntil = [datetime]::MinValue
@@ -2348,9 +2472,9 @@ function Test-VdEnterBusy {
     return (Get-Date) -lt $script:vdEnterBusyUntil
 }
 
-# 用户抓起小宠（拖拽激活）时调用：立刻停掉入场动画并解除 busy，别跟鼠标抢位置。
-# run-in 动 Left、drop 动 Top，两个都要清；淡入/缩放也要清 —— 它们带 260ms 的
-# BeginTime，延迟期里宠物是隐身的，拖在手里必须立刻现形（Opacity 基值被压成过 0，
+# 用户抓起小宠（拖拽激活）时调用：立刻停掉入场动画并解除 busy。
+# 要清的内容层属性：enterOffset.X/Y、淡入、缩放 —— 它们带 260ms 的 BeginTime，
+# 延迟期里宠物是隐身的，拖在手里必须立刻现形（Opacity 基值被压成过 0，
 # 清完动画要显式拉回 1）。清掉动画后各属性落回基值：enterOffset=0 / enterScale=1。
 function Stop-VdEnterWindowAnim {
     try {
@@ -2362,6 +2486,7 @@ function Stop-VdEnterWindowAnim {
         if ($null -ne $rootLayerEl) {
             $rootLayerEl.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $null)
             $rootLayerEl.Opacity = 1.0
+            $enterOffsetEl.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $null)
             $enterOffsetEl.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $null)
             $enterScaleEl.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleXProperty, $null)
             $enterScaleEl.BeginAnimation([System.Windows.Media.ScaleTransform]::ScaleYProperty, $null)
@@ -2476,16 +2601,15 @@ function Invoke-VdEnterTeleport {
     }
 }
 
-# drop：空降落地。窗口（连宠带气泡一起）从最终位置上方 1.2 个身位自由落体，
-# BounceEase 落地弹两下 —— 全程都是位移，是观感最明确的一档。
-# 动 Window.Top 而不是 enterOffset：位移超出窗口矩形的内容会被窗口裁掉，
-# 挪整个窗口才能让小宠「从天上掉下来」穿过桌面空间，而不是从隐形天花板后钻出来。
+# drop：空降落地。只在窗口自己的透明边距里向下落 + 落地回弹，**不移动窗口**。
+# 旧版动 Window.Top、从上移窗口高度 1.2 倍的位置落下：连续切虚拟桌面时，上一次动画
+# 尚未结束就读到被动画改小的 Top 作为新的终点，每次都再往上叠一段，最后整只跑到
+# 屏幕上方几千像素外（真实事故）。桌面宠物的位置是受保护状态，入场效果只许动内容层。
 function Invoke-VdEnterDrop {
     $w = [double]$window.ActualWidth
     $h = [double]$window.ActualHeight
     if ($h -le 1 -or $w -le 1) { Invoke-VdEnterBounce; return }
-    $finalTop = [double]$window.Top
-    $fromTop = $finalTop - $h * 1.2 - 20.0
+    $rise = [math]::Max(12.0, [math]::Min(28.0, $h * 0.18))
     $ms = 650
     $script:vdEnterBusyUntil = (Get-Date).AddMilliseconds($script:vdEnterDelayMs + $ms + 300)
 
@@ -2499,79 +2623,34 @@ function Invoke-VdEnterDrop {
     $bounce.Bounciness = 3.0
     $bounce.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
     $dur = New-Object System.Windows.Duration -ArgumentList ([TimeSpan]::FromMilliseconds($ms))
-    $fall = New-Object System.Windows.Media.Animation.DoubleAnimation -ArgumentList @($fromTop, $finalTop, $dur)
+    $fall = New-Object System.Windows.Media.Animation.DoubleAnimation -ArgumentList @((0.0 - $rise), 0.0, $dur)
     $fall.EasingFunction = $bounce
     Add-EnterBeginTime $fall
-    $window.BeginAnimation([System.Windows.Window]::TopProperty, $fall)
+    $enterOffsetEl.BeginAnimation([System.Windows.Media.TranslateTransform]::YProperty, $fall)
 }
 
-# run-in 的两个手感旋钮：
-#   跑速 = 宠物平时步速（wander 每帧步进）× vdEnterRunPaceX，匀速无缓动；
-#   可见跑程最长 vdEnterRunMaxMs 毫秒（离边缘太远时起点往回收一点，跑动中淡入登场）。
-$script:vdEnterRunPaceX = 1.4
-$script:vdEnterRunMaxMs = 3200
-
-# run-in：从较近的屏幕左右边缘「跑进来」，真实移动窗口（Window.Left 是依赖属性，可动画），
-# 同时用 Set-Action 播走路动作让腿动起来；方向按小宠本体离哪边边缘近自动选。
-# 起跑点以「小宠本体」的矩形为准，而不是整个窗口：气泡一展开窗口会比小宠宽一大截，
-# 按窗口贴屏幕边算，本体其实早就在屏幕里一大截了，观感就是「没从边缘来」。
-# 量出本体在窗口里的位置，让起跑时本体刚好完全在屏幕外，才是真正的「从边缘跑进来」。
-# 速度与宠物自己的移动节奏同源（见顶部旋钮注释）；量不到尺寸/屏幕 bounds 时退回弹跳样式。
+# run-in：在窗口内部从左侧/右侧小跑进站位，配走路动作；窗口本身严格留在桌面内。
+# 旧版从屏幕边缘外动画 Window.Left，既是「宠物跑到桌面外」的另一个入口，也会像 drop
+# 一样在动画被打断时拿中间值当下一轮终点。现在只动内容层的 enterOffset.X，不碰窗口坐标。
 function Invoke-VdEnterRunIn {
     $w = [double]$window.ActualWidth
-    if ($w -le 1) { Invoke-VdEnterBounce; return }
-    $vs = Get-VirtualScreenBounds
-    if ($null -eq $vs) { Invoke-VdEnterBounce; return }
+    $h = [double]$window.ActualHeight
+    if ($w -le 1 -or $h -le 1) { Invoke-VdEnterBounce; return }
     $finalLeft = [double]$window.Left
-
-    # 量小宠本体在窗口里的矩形（petShell 是 140x140 格子套 LayoutTransform 缩放，
-    # ActualWidth 即缩放后的实际显示宽度；TranslatePoint 给出它在窗口里的左上角）
-    $petOffX = 0.0
-    $petW = $w
-    try {
-        if ($null -ne $petShellEl) {
-            $pt = $petShellEl.TranslatePoint((New-Object System.Windows.Point -ArgumentList 0, 0), $window)
-            if ($null -ne $pt) {
-                $petOffX = [double]$pt.X
-                $pw = [double]$petShellEl.ActualWidth
-                if ($pw -gt 1) { $petW = $pw }
-            }
-        }
-    } catch { }
-    $petCenterX = $finalLeft + $petOffX + $petW / 2.0
-    $midX = (($vs.Left + $vs.Right) / 2.0)
-    if ($petCenterX -le $midX) {
-        # 本体从左边缘外进场（本体右缘 = 屏幕左缘 - 6px），面朝右跑
-        $from = $vs.Left - $petOffX - $petW - 6.0
-        $dir = 'running-right'
-        if ($from -ge $finalLeft) { Invoke-VdEnterBounce; return }
-    } else {
-        # 本体从右边缘外进场（本体左缘 = 屏幕右缘 + 6px），面朝左跑
-        $from = $vs.Right - $petOffX + 6.0
-        $dir = 'running-left'
-        if ($from -le $finalLeft) { Invoke-VdEnterBounce; return }
+    $finalTop = [double]$window.Top
+    $areas = @()
+    try { $areas = @(Get-PetWorkAreasDip (Get-WindowDpiScale $window)) } catch { }
+    $midX = $finalLeft + ($w / 2.0)
+    if ($areas.Count -gt 0) {
+        $fit = Get-PetContainedPos $areas $w $h $finalLeft $finalTop
+        if ($null -ne $fit -and $null -ne $fit.area) { $midX = (([double]$fit.area.Left + [double]$fit.area.Right) / 2.0) }
+        else { $midX = (([double]$areas[0].Left + [double]$areas[0].Right) / 2.0) }
     }
-    $dist = [math]::Abs($finalLeft - $from)
-    if ($dist -lt 120.0) { Invoke-VdEnterBounce; return }
-    # 与 wander 同速：wanderSpeed px / AnimFpsMs ms（都拿不到就用默认 3px/40ms ≈ 75px/s）。
-    # 两个手感旋钮同样兜底默认值 —— 常量万一没定义（比如被裁剪的宿主环境）也不能算出 NaN。
-    $ws = 3.0
-    try { if ($null -ne $script:wanderSpeed) { $ws = [double]$script:wanderSpeed } } catch { }
-    $fms = 40.0
-    try { if ($null -ne $Config -and $null -ne $Config.AnimFpsMs) { $fms = [double]$Config.AnimFpsMs } } catch { }
-    $pace = 1.4
-    try { if ($null -ne $script:vdEnterRunPaceX) { $pace = [double]$script:vdEnterRunPaceX } } catch { }
-    $maxMs = 3200
-    try { if ($null -ne $script:vdEnterRunMaxMs) { $maxMs = [double]$script:vdEnterRunMaxMs } } catch { }
-    $speed = ($ws / $fms) * $pace              # px/ms
-    $maxDist = $speed * $maxMs
-    if ($dist -gt $maxDist) {
-        if ($from -gt $finalLeft) { $from = $finalLeft + $maxDist } else { $from = $finalLeft - $maxDist }
-        $dist = $maxDist
-    }
-    $msRaw = $dist / $speed
-    if ([double]::IsNaN($msRaw) -or [double]::IsInfinity($msRaw)) { Invoke-VdEnterBounce; return }
-    $ms = [int][math]::Max(600, [math]::Min(3200, $msRaw))
+    $petCenterX = $finalLeft + ($w / 2.0)
+    $slide = [math]::Max(18.0, [math]::Min(36.0, $w * 0.18))
+    if ($petCenterX -le $midX) { $fromOffset = 0.0 - $slide; $dir = 'running-right' }
+    else { $fromOffset = $slide; $dir = 'running-left' }
+    $ms = 420
     $script:vdEnterBusyUntil = (Get-Date).AddMilliseconds($script:vdEnterDelayMs + $ms + 300)
     $dur = New-Object System.Windows.Duration -ArgumentList ([TimeSpan]::FromMilliseconds($ms))
 
@@ -2580,12 +2659,13 @@ function Invoke-VdEnterRunIn {
     Add-EnterBeginTime $fade
     $rootLayerEl.BeginAnimation([System.Windows.UIElement]::OpacityProperty, $fade)
 
-    # 不加 EasingFunction：匀速直线，和 wander 恒定步进一致
-    $run = New-Object System.Windows.Media.Animation.DoubleAnimation -ArgumentList @($from, $finalLeft, $dur)
+    $ease = New-Object System.Windows.Media.Animation.CubicEase
+    $ease.EasingMode = [System.Windows.Media.Animation.EasingMode]::EaseOut
+    $run = New-Object System.Windows.Media.Animation.DoubleAnimation -ArgumentList @($fromOffset, 0.0, $dur)
+    $run.EasingFunction = $ease
     Add-EnterBeginTime $run
-    $window.BeginAnimation([System.Windows.Window]::LeftProperty, $run)
-    # 反应时长 = 延迟 + 跑动时长 + 一点余量：落地后腿再迈两步才停下，不那么机械
-    Set-Action $dir ($script:vdEnterDelayMs + $ms + 150)
+    $enterOffsetEl.BeginAnimation([System.Windows.Media.TranslateTransform]::XProperty, $run)
+    Set-Action $dir ($script:vdEnterDelayMs + $ms + 200)
 }
 
 function Play-DesktopEnterAnimation {
@@ -3354,8 +3434,8 @@ $vdEnterMenu = [System.Windows.Forms.ToolStripMenuItem]::new('切换入场动画
 $vdEnterMenu.Enabled = $script:vdeskInteropAvailable
 $script:vdEnterAnimPresets = @(
     @{ label = '弹跳出场（默认）';             value = 'bounce'   },
-    @{ label = '跑场入场（从屏幕边缘跑进来）'; value = 'run-in'   },
-    @{ label = '空降落地（从天上掉下来）';     value = 'drop'     },
+    @{ label = '跑场入场（窗内小跑，不出屏）'; value = 'run-in'   },
+    @{ label = '空降落地（窗内落下，不出屏）'; value = 'drop'     },
     @{ label = '传送闪现';                     value = 'teleport' },
     @{ label = '简约淡入';                     value = 'simple'   },
     @{ label = '随机换花样';                   value = 'random'   },
@@ -4477,28 +4557,51 @@ function Update-Wander {
         }
         if (-not $allowed) { return }
 
-        $wa = [System.Windows.SystemParameters]::WorkArea
         $w = [double]$window.ActualWidth
         $h = [double]$window.ActualHeight
         if ($w -le 0 -or $h -le 0) { return }
+        # 在宠物当前所在的那块屏的工作区里溜达（不是主屏 WorkArea，也不是跨屏并集），
+        # 并且每帧都按「整窗完整可见」夹紧。目标点每轮也重新投影到当前工作区，
+        # 这样行走途中改分辨率/任务栏换边，它也不会一直顶着旧目标撞边。
+        $areas = @(Get-PetWorkAreasDip (Get-WindowDpiScale $window))
+        if ($areas.Count -eq 0) { return }
+        $curX = [double]$window.Left
+        $curY = [double]$window.Top
+        $fit = Get-PetContainedPos $areas $w $h $curX $curY
+        if ($null -eq $fit -or $null -eq $fit.area) { return }
+        $wa = $fit.area
+        if ([math]::Abs([double]$fit.x - $curX) -gt 0.01 -or [math]::Abs([double]$fit.y - $curY) -gt 0.01) {
+            $script:syncingSize = $true
+            try { $window.Left = [double]$fit.x; $window.Top = [double]$fit.y }
+            finally { $script:syncingSize = $false }
+            $curX = [double]$fit.x; $curY = [double]$fit.y
+        }
 
         $now = Get-Date
         # 歇够了才挑新目标
         if ($now -lt $state.wanderRestUntil) { return }
 
         if ($null -eq $state.wanderTargetX -or $null -eq $state.wanderTargetY) {
-            $t = Get-WanderTarget $wa $w $h ([double]$window.Left) ([double]$window.Top) 140
+            $t = Get-WanderTarget $wa $w $h $curX $curY 140
+            $state.wanderTargetX = [double]$t.x
+            $state.wanderTargetY = [double]$t.y
+        } else {
+            $t = Get-WanderClamped $wa $w $h ([double]$state.wanderTargetX) ([double]$state.wanderTargetY)
             $state.wanderTargetX = [double]$t.x
             $state.wanderTargetY = [double]$t.y
         }
 
-        $step = Get-WanderStep ([double]$window.Left) ([double]$window.Top) `
+        $step = Get-WanderStep $curX $curY `
                                ([double]$state.wanderTargetX) ([double]$state.wanderTargetY) $script:wanderSpeed
         $point = Get-WanderClamped $wa $w $h ([double]$step.x) ([double]$step.y)
         # 取整：素材形态下亚像素位移会让整张像素贴图每帧重采样（就是那个「频闪」），
         # 所以走动也用整数坐标，画面是稳的。
-        $nx = [math]::Round([double]$point.x)
-        $ny = [math]::Round([double]$point.y)
+        $minXi = [math]::Ceiling([double]$wa.Left); $minYi = [math]::Ceiling([double]$wa.Top)
+        $maxXi = [math]::Floor([double]$wa.Right - $w); $maxYi = [math]::Floor([double]$wa.Bottom - $h)
+        if ($maxXi -lt $minXi) { $maxXi = $minXi }
+        if ($maxYi -lt $minYi) { $maxYi = $minYi }
+        $nx = [math]::Min([math]::Max([math]::Round([double]$point.x), $minXi), $maxXi)
+        $ny = [math]::Min([math]::Max([math]::Round([double]$point.y), $minYi), $maxYi)
         if ([double]$window.Left -ne $nx) { $window.Left = $nx }
         if ([double]$window.Top -ne $ny) { $window.Top = $ny }
 
@@ -4558,7 +4661,7 @@ $animTimer.Add_Tick({
         # 随机移动：先挪窗口（内部会自己判断能不能动），再决定播哪个动作。
         # 放在这里（而不是轮询定时器）是因为它要跟动画同步：40ms 一步走着才顺，
         # 500ms 一步会变成一跳一跳的。
-        # run-in 入场动画正在移动窗口时让路，否则走路步进会把窗口拽回去跟动画打架
+        # 切桌面入场过渡期间暂停 wander，等过渡结束再继续走
         if ($tickPlan.wander -and -not (Test-VdEnterBusy)) { Update-Wander }
         if (-not $state.dragging -and -not ($state.reaction -and (Get-Date) -lt $state.reactionEnd)) {
             $dir = [string]$state.wanderLastDir
@@ -4890,7 +4993,9 @@ $window.Add_MouseLeftButtonDown({
                         $cursorX = [int]$pt.X
                         $cursorY = [int]$pt.Y
                     }
-                    $vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+                    # 只认光标所在的这一块屏，并扣掉任务栏：拖拽时整窗必须留在工作区。
+                    $scr = [System.Windows.Forms.Screen]::FromPoint([System.Drawing.Point]::new($cursorX, $cursorY))
+                    $vs = $scr.WorkingArea
                     $boundsPx = @{
                         Left = [double]$vs.X; Top = [double]$vs.Y
                         Right = [double]$vs.Right; Bottom = [double]$vs.Bottom
@@ -4931,16 +5036,22 @@ $window.Add_MouseMove({
             if ([bool]$script:dragStart.win32) {
                 $pt = New-Object KunPet.DragPoint
                 if (-not [KunPet.WindowDrag]::GetCursorPos([ref]$pt)) { return }
+                $scrNow = [System.Windows.Forms.Screen]::FromPoint([System.Drawing.Point]::new($pt.X, $pt.Y))
+                $waNow = $scrNow.WorkingArea
+                $boundsNow = @{
+                    Left = [double]$waNow.Left; Top = [double]$waNow.Top
+                    Right = [double]$waNow.Right; Bottom = [double]$waNow.Bottom
+                }
                 $p = Get-DragWindowPos `
                     ([double]$script:dragStart.leftPx) ([double]$script:dragStart.topPx) `
                     ([double]($pt.X - $script:dragStart.screenX)) `
                     ([double]($pt.Y - $script:dragStart.screenY)) `
-                    1.0 $script:dragStart.bounds `
-                    ([double]$script:dragStart.winWpx) ([double]$script:dragStart.winHpx) 40.0
+                    1.0 $boundsNow `
+                    ([double]$script:dragStart.winWpx) ([double]$script:dragStart.winHpx) 0.0
                 if ($p.moved) {
                     $script:dragStart.moved = $true
                     $state.dragging = $true
-                    # 用户抓起小宠：立刻停掉入场位移动画（run-in 的 Left / drop 的 Top），别跟鼠标抢位置
+                    # 用户抓起小宠：立刻停掉入场动画，别跟鼠标抢内容层
                     Stop-VdEnterWindowAnim
                 }
                 if (-not $state.dragging) { return }
@@ -4957,16 +5068,17 @@ $window.Add_MouseMove({
                 $relPoint = [System.Windows.Input.Mouse]::GetPosition($window)
                 $screenPoint = $window.PointToScreen($relPoint)
                 $dpi = Get-WindowDpiScale $window
-                $vs = Get-VirtualScreenBounds
+                $areasAt = @(Get-PetWorkAreasDipAtPx $screenPoint.X $screenPoint.Y $dpi)
+                $vs = if ($areasAt.Count -gt 0) { $areasAt[0] } else { Get-VirtualScreenBounds }
                 $p = Get-DragWindowPos `
                     ([double]$script:dragStart.left) ([double]$script:dragStart.top) `
                     ($screenPoint.X - $script:dragStart.screenX) `
                     ($screenPoint.Y - $script:dragStart.screenY) `
-                    $dpi $vs ([double]$window.ActualWidth) ([double]$window.ActualHeight) 40.0
+                    $dpi $vs ([double]$window.ActualWidth) ([double]$window.ActualHeight) 0.0
                 if ($p.moved) {
                     $script:dragStart.moved = $true
                     $state.dragging = $true
-                    # 用户抓起小宠：立刻停掉入场位移动画（run-in 的 Left / drop 的 Top），别跟鼠标抢位置
+                    # 用户抓起小宠：立刻停掉入场动画，别跟鼠标抢内容层
                     Stop-VdEnterWindowAnim
                 }
                 if (-not $state.dragging) { return }
@@ -4998,7 +5110,7 @@ $window.Add_MouseLeftButtonUp({
                     }
                 } catch { }
             }
-            if ($moved) { Save-Settings }
+            if ($moved) { [void](Protect-PetWindowPosition); Save-Settings }
             if (-not $moved) {
                 if ($script:clickPending) {
                     # 双击 = 跳一下
@@ -5074,6 +5186,7 @@ $window.Add_MouseRightButtonUp({
 $window.Add_Closed({
     $pollTimer.Stop(); $animTimer.Stop(); $script:clickTimer.Stop()
     try { $script:vdTimer.Stop() } catch { }
+    try { $script:boundsGuardTimer.Stop() } catch { }
     Save-Settings
     try { $notify.Visible = $false } catch { }
     try { if ($mutex) { $mutex.ReleaseMutex() } } catch { }
@@ -5089,10 +5202,18 @@ $script:vdTimer = New-Object System.Windows.Threading.DispatcherTimer
 $script:vdTimer.Interval = [TimeSpan]::FromMilliseconds(180)
 $script:vdTimer.Add_Tick({ try { Update-VirtualDesktopMode } catch { } })
 
+# 桌面边界护栏：独立于拖拽/走路/气泡刷新，150ms 巡检一次真实窗口矩形。
+# 正常在界内时只做 GetWindowRect + 整数比较，不写窗口属性；只有真正越界才挪回来。
+# 改分辨率、拔副屏、任务栏移动、外部程序挪窗，以及任何遗漏的尺寸副作用都由它兜底。
+$script:boundsGuardTimer = New-Object System.Windows.Threading.DispatcherTimer
+$script:boundsGuardTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+$script:boundsGuardTimer.Add_Tick({ try { [void](Protect-PetWindowPosition) } catch { } })
+
 # 启动后首次渲染完成：装载期的临时分配此时都可以交还了（见 Invoke-MemoryTrim）。
 # 加一次性标记兜底 —— 即使 ContentRendered 因某种原因再次触发也不会反复 GC。
 $script:trimOnBootDone = $false
 $window.Add_ContentRendered({
+    try { [void](Protect-PetWindowPosition) } catch { }
     if ($script:trimOnBootDone) { return }
     $script:trimOnBootDone = $true
     try { Invoke-MemoryTrim } catch { }
@@ -5102,6 +5223,9 @@ $window.Add_ContentRendered({
 $window.Add_Loaded({
     try {
         $script:vdHwnd = ([System.Windows.Interop.WindowInteropHelper]::new($window)).Handle
+        # 首次真正有 HWND 就立刻校正一次；随后由 150ms 护栏持续守着。
+        [void](Protect-PetWindowPosition)
+        $script:boundsGuardTimer.Start()
         if ($script:vdeskInteropAvailable -and $script:vdHwnd -ne [IntPtr]::Zero) {
             # 先跑一次：记下「初始桌面」，fixed 模式立刻就有锚点
             Update-VirtualDesktopMode
@@ -5129,12 +5253,32 @@ $script:pendingPosH = 0.0
 $window.Add_SizeChanged({
     try {
         if ($script:syncingSize) { return }
-        # 拖着或自己走路时别改 Left/Top：气泡/提示一变宽会把窗口拽回去，像卡停。
-        # run-in 入场动画正在移动窗口时同样让路，否则重锚定会跟动画抢 Left/Top。
-        if ($state.dragging -or (Test-PetIsWalking) -or (Test-VdEnterBusy)) { return }
         $w = [double]$window.ActualWidth
         $h = [double]$window.ActualHeight
         if ($w -le 0 -or $h -le 0) { return }
+        # 拖着或自己走路时别重锚改 Left/Top（会像卡停），但尺寸基准仍要跟上当前布局；
+        # 护栏会紧接着把窗口挪回界内。入场动画现在只动内容层，不阻止尺寸重排。
+        if ($state.dragging -or (Test-PetIsWalking)) {
+            $script:winW = $w
+            $script:winH = $h
+            return
+        }
+        $areas = @(Get-PetWorkAreasDip (Get-WindowDpiScale $window))
+
+        # 统一把候选左上角夹进候选所在屏的工作区，保证新尺寸下整窗仍在桌面内。
+        # WPF 的 SystemParameters.WorkArea 只代表主屏，这里必须用每块屏各自的工作区。
+        $keepContained = {
+            param([double]$candLeft, [double]$candTop)
+            if ($areas.Count -eq 0) { return @{ x = $candLeft; y = $candTop } }
+            $g = Get-PetContainedPos $areas $w $h $candLeft $candTop
+            if ($null -eq $g -or $null -eq $g.area) { return @{ x = $candLeft; y = $candTop } }
+            # 先取整保持像素贴图稳定；取整若越过边界，再夹一次（可能带小数，但绝不越界）。
+            $rx = [math]::Round([double]$g.x)
+            $ry = [math]::Round([double]$g.y)
+            $g2 = Get-PetContainedPos $areas $w $h $rx $ry
+            if ($null -ne $g2 -and $null -ne $g2.area) { return @{ x = [double]$g2.x; y = [double]$g2.y } }
+            return @{ x = [double]$g.x; y = [double]$g.y }
+        }
         # 首次布局：按上次保存的尺寸还原「底边 + 水平中心」，
         # 这样重启后小宠还停在你放的位置，不会因为气泡行数不同而挪窝
         if ($script:pendingPosH -gt 0) {
@@ -5144,16 +5288,10 @@ $window.Add_SizeChanged({
             $script:pendingPosH = 0.0
             $nl = [double]$window.Left + $adjW
             $nt = [double]$window.Top + $adjH
-            # 别把窗口还原到屏幕外（气泡长的时候底边可能超出工作区）
-            $wa = [System.Windows.SystemParameters]::WorkArea
-            if ($nl -lt $wa.Left) { $nl = $wa.Left }
-            if ($nl + $w -gt $wa.Right) { $nl = $wa.Right - $w }
-            if ($nt + $h -gt $wa.Bottom) { $nt = $wa.Bottom - $h }
-            if ($nt -lt $wa.Top) { $nt = $wa.Top }
+            $c = & $keepContained $nl $nt
             $script:syncingSize = $true
-            $window.Left = [math]::Round($nl)
-            $window.Top = [math]::Round($nt)
-            $script:syncingSize = $false
+            try { $window.Left = [double]$c.x; $window.Top = [double]$c.y }
+            finally { $script:syncingSize = $false }
             $script:winW = $w
             $script:winH = $h
             return
@@ -5162,10 +5300,12 @@ $window.Add_SizeChanged({
             $dw = $w - $script:winW
             $dh = $h - $script:winH
             if ([math]::Abs($dw) -gt 0.4 -or [math]::Abs($dh) -gt 0.4) {
+                $nl = [math]::Round([double]$window.Left - $dw / 2.0)
+                $nt = [math]::Round([double]$window.Top - $dh)
+                $c = & $keepContained $nl $nt
                 $script:syncingSize = $true
-                $window.Left = [math]::Round([double]$window.Left - $dw / 2.0)
-                $window.Top  = [math]::Round([double]$window.Top - $dh)
-                $script:syncingSize = $false
+                try { $window.Left = [double]$c.x; $window.Top = [double]$c.y }
+                finally { $script:syncingSize = $false }
             }
         }
         $script:winW = $w

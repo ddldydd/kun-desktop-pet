@@ -1,4 +1,4 @@
-# Runtime smoke test for the configurable virtual-desktop enter animations
+﻿# Runtime smoke test for the configurable virtual-desktop enter animations
 # (vdEnterAnim: off / simple / bounce / run-in / teleport / random).
 #
 # How it works: the real animation functions (Play-DesktopEnterAnimation +
@@ -33,8 +33,6 @@ Check 'extract: all 9 enter-anim functions found' ($funcs.Count -eq $wanted.Coun
 foreach ($f in $funcs) { Invoke-Expression $f.Extent.Text }
 # top-level constants live outside functions in the main script, so set them here too
 $script:vdEnterDelayMs = 260
-$script:vdEnterRunPaceX = 1.4
-$script:vdEnterRunMaxMs = 3200
 
 # ---- fake environment ----
 $script:state = @{ vdEnterAnim = 'simple' }
@@ -42,7 +40,12 @@ $script:actions = New-Object System.Collections.ArrayList
 function Set-Action([string]$action, [int]$holdMs) {
     [void]$script:actions.Add(@{ dir = $action; holdMs = $holdMs })
 }
-function Get-VirtualScreenBounds { return @{ Left = 0.0; Top = 0.0; Right = 1920.0; Bottom = 1040.0 } }
+function Get-WindowDpiScale($w) { return 1.0 }
+function Get-PetWorkAreasDip([double]$dpi = 1.0) {
+    return @(@{ Left = 0.0; Top = 0.0; Right = 1857.0; Bottom = 1040.0; Primary = $true; Device = 'TEST' })
+}
+# run-in 用真实的工作区选择纯函数；从发行模块加载，测的是同一份几何代码。
+. (Join-Path (Split-Path -Parent $here) 'kun-pet-wander.ps1')
 function Write-Log([string]$m) { $script:lastLog = $m }
 $script:lastLog = ''
 $script:tickErrors = New-Object System.Collections.ArrayList
@@ -106,45 +109,48 @@ foreach ($style in @('simple', 'bounce', 'teleport')) {
     Check ($style + ': no tick error') ($script:tickErrors.Count -eq 0)
 }
 
-# ---- drop: falls from above with a bounce, window-level animation + busy guard ----
+# ---- drop: 只在窗口内部向下落；窗口坐标始终不动（旧版动 Window.Top 会越叠越飞出屏） ----
 $script:state.vdEnterAnim = 'drop'
 $script:rootLayerEl.Opacity = 1.0
 $finalTop = [double]$script:window.Top
+$finalLeft = [double]$script:window.Left
 Play-DesktopEnterAnimation
 Check 'drop: pre-darkened (base opacity = 0)' ($script:rootLayerEl.GetAnimationBaseValue([System.Windows.UIElement]::OpacityProperty) -eq 0.0)
 $msd = [int]($script:vdEnterBusyUntil - (Get-Date)).TotalMilliseconds
 Check ('drop: busy covers delay+fall (1100-1300ms, got ' + $msd + ')') ($msd -gt 1100 -and $msd -lt 1300)
 Wait-Dispatcher 1400
 Check 'drop: opacity restored to 1' ([math]::Abs($script:rootLayerEl.Opacity - 1.0) -lt 0.001)
-Check 'drop: window landed on final Top' ([math]::Abs($script:window.Top - $finalTop) -lt 0.5)
+Check 'drop: real window Top never animated away' ([math]::Abs($script:window.Top - $finalTop) -lt 0.001)
+Check 'drop: content-layer Y settled at 0' ([math]::Abs($script:enterOffsetEl.Y) -lt 0.001)
 Check 'drop: busy expired after timeout' (-not (Test-VdEnterBusy))
 
-# ---- run-in: real window move + walking action + busy window ----
+# ---- run-in: 只在窗内小跑 + walking action + busy window；不再从屏外动画 Window.Left ----
 $script:state.vdEnterAnim = 'run-in'
 $script:rootLayerEl.Opacity = 1.0
 $script:actions.Clear()
 Play-DesktopEnterAnimation
 Check 'run-in: pre-darkened (base opacity = 0)' ($script:rootLayerEl.GetAnimationBaseValue([System.Windows.UIElement]::OpacityProperty) -eq 0.0)
 Check 'run-in: busy window active' (Test-VdEnterBusy)
-# test geometry: pet body = full 120px window, pet center left of mid -> left-edge entry,
-# dist 626px > maxDist (105px/s * 3.2s = 336px) -> start pulled inward, run capped at 3200ms
-# busy = delay 260 + run 3200 + slack 300 = 3760
+# busy = delay 260 + in-window run 420 + slack 300 = 980ms
 $ms = [int]($script:vdEnterBusyUntil - (Get-Date)).TotalMilliseconds
-Check ('run-in: busy covers delay+run (3600-3900ms, got ' + $ms + ')') ($ms -gt 3600 -and $ms -lt 3900)
+Check ('run-in: busy covers delay+run (850-1100ms, got ' + $ms + ')') ($ms -gt 850 -and $ms -lt 1100)
 Check 'run-in: walking action set' ($script:actions.Count -ge 1 -and $script:actions[0].dir -in @('running-left', 'running-right'))
-Check 'run-in: action hold >= delay+run duration' ([int]$script:actions[0].holdMs -ge 3500)
-Wait-Dispatcher 3800
+Check 'run-in: action hold >= delay+run duration' ([int]$script:actions[0].holdMs -ge 650)
+Check 'run-in: real window Left stays in place even mid-animation' ([math]::Abs($script:window.Left - $finalLeft) -lt 0.001)
+Wait-Dispatcher 1300
 Check 'run-in: opacity restored to 1' ([math]::Abs($script:rootLayerEl.Opacity - 1.0) -lt 0.001)
-Check 'run-in: window landed on final Left' ([math]::Abs($script:window.Left - $finalLeft) -lt 0.5)
+Check 'run-in: real window Left unchanged after animation' ([math]::Abs($script:window.Left - $finalLeft) -lt 0.001)
+Check 'run-in: content-layer X settled at 0' ([math]::Abs($script:enterOffsetEl.X) -lt 0.001)
 Start-Sleep -Milliseconds 200
 Check 'run-in: busy expired after timeout' (-not (Test-VdEnterBusy))
 
-# ---- Stop-VdEnterRunIn: drag takeover stops the Left animation ----
+# ---- drag takeover stops the content-layer animation (never moves window Left) ----
 Play-DesktopEnterAnimation
 Check 'run-in (2nd): busy active again' (Test-VdEnterBusy)
 Stop-VdEnterWindowAnim
 Check 'run-in: stop clears busy' (-not (Test-VdEnterBusy))
-Check 'run-in: stop removes Left animation (value = base)' ([math]::Abs($script:window.Left - $finalLeft) -lt 0.5)
+Check 'run-in: stop clears content X/Y animation (values = base)' ([math]::Abs($script:enterOffsetEl.X) -lt 0.001 -and [math]::Abs($script:enterOffsetEl.Y) -lt 0.001)
+Check 'run-in: stop leaves real window Left untouched' ([math]::Abs($script:window.Left - $finalLeft) -lt 0.001)
 Wait-Dispatcher 400
 Check 'run-in: opacity not stuck at 0 after stop' ([math]::Abs($script:rootLayerEl.Opacity - 1.0) -lt 0.01)
 

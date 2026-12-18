@@ -64,6 +64,11 @@ foreach ($mod in @('kun-pet-wander.ps1', 'kun-pet-ui.ps1', 'kun-pet-update.ps1',
 
 # ---- 2. 生成带测试钩子的副本 ----
 $body = [IO.File]::ReadAllText($petPs1, [Text.Encoding]::UTF8)
+# 本用例只测「重置位置」本身：先关掉独立运行的 150ms 自动边界护栏（由
+# test-bounds-live.ps1 专门测），否则窗口刚被搬到屏外就被护栏拉回，测不到重置把
+# 它从屏外叫回来的过程。产品文件不修改，只改本进程使用的临时副本。
+$body = $body.Replace('[void](Protect-PetWindowPosition)', '$null')
+$body = $body.Replace('$script:boundsGuardTimer.Start()', '# bounds guard disabled by reset test')
 $anchor = '$null = $window.ShowDialog()'
 if ($body.IndexOf($anchor) -lt 0) { throw '找不到 $window.ShowDialog() 锚点，脚本结构可能变了' }
 $hook = @"

@@ -211,5 +211,72 @@ CheckNear 'NaN 留白 → 按 0 处理 x' $r.x (1920.0 - 240.0)
 CheckNear 'NaN 留白 → 按 0 处理 y' $r.y (1080.0 - 320.0)
 
 Write-Host ""
+Write-Host "=== 10. 硬边界：整窗完整落在某块真实桌面的工作区内（Get-PetContainedPos）===" -ForegroundColor Cyan
+# 主屏右侧有 63px 竖向任务栏，可用工作区只到1857；第二块屏从1920开始（中间是物理边框/空洞）。
+# 不能按0..3840的虚拟屏大矩形夹，否则会停在任务栏下面、或卡在两屏之间没有桌面的坐标上。
+$desk = @(
+    @{ Left = 0.0; Top = 0.0; Right = 1857.0; Bottom = 1080.0; Primary = $true; Device = 'PRIMARY' },
+    @{ Left = 1920.0; Top = 0.0; Right = 3840.0; Bottom = 1040.0; Primary = $false; Device = 'SECOND' }
+)
+$curW = 223.0; $curH = 171.0
+$g = Get-PetContainedPos $desk $curW $curH 800.0 400.0
+CheckNear '主屏界内：x 不动' $g.x 800.0
+CheckNear '主屏界内：y 不动' $g.y 400.0
+Check '主屏界内：选中主屏' $g.area.Device 'PRIMARY'
+CheckTrue '主屏界内：fits=True' ([bool]$g.fits)
+
+$g = Get-PetContainedPos $desk $curW $curH 1700.0 500.0
+CheckNear '压到主屏右侧任务栏 → 左边拉回 Right-winW，整窗不越界' $g.x (1857.0 - $curW)
+CheckNear '主屏右缘调整不影响 y' $g.y 500.0
+Check '仍归主屏' $g.area.Device 'PRIMARY'
+
+$g = Get-PetContainedPos $desk $curW $curH 500.0 1000.0
+CheckNear '底边越界 → y=Bottom-winH' $g.y (1080.0 - $curH)
+CheckNear '底边调整不影响 x' $g.x 500.0
+
+$g = Get-PetContainedPos $desk $curW $curH -500.0 -300.0
+CheckNear '左上越界 → x=Left' $g.x 0.0
+CheckNear '左上越界 → y=Top' $g.y 0.0
+
+$g = Get-PetContainedPos $desk $curW $curH 3000.0 700.0
+CheckNear '在副屏界内：x 保持' $g.x 3000.0
+CheckNear '在副屏界内：y 保持' $g.y 700.0
+Check '选中副屏' $g.area.Device 'SECOND'
+
+$g = Get-PetContainedPos $desk $curW $curH 3000.0 950.0
+CheckNear '副屏自己的底边是1040（不是主屏1080）→ y=1040-winH' $g.y (1040.0 - $curH)
+
+$g = Get-PetContainedPos $desk $curW $curH 1900.0 100.0
+CheckNear '跨在主副屏之间的空洞 → 收进最近可用的副屏' $g.x 1920.0
+CheckTrue '收进副屏后整窗在副屏工作区内' (($g.x -ge 1920.0) -and ($g.x + $curW -le 3840.0) -and ($g.y -ge 0.0) -and ($g.y + $curH -le 1040.0))
+
+$g = Get-PetContainedPos $desk $curW $curH 60000.0 60000.0
+CheckTrue '远处甩飞 → 夹到某块真实工作区内' (($null -ne $g.area) -and ($g.x -ge $g.area.Left) -and ($g.x + $curW -le $g.area.Right) -and ($g.y -ge $g.area.Top) -and ($g.y + $curH -le $g.area.Bottom))
+
+$g = Get-PetContainedPos $desk $curW $curH 1658.0 -2175.0
+CheckNear '实际事故：被连续空降动画带到 y=-2175 → x 避开任务栏' $g.x (1857.0 - $curW)
+CheckNear '实际事故：y 拉回桌面上沿' $g.y 0.0
+
+$g = Get-PetContainedPos $desk 5000.0 5000.0 99999.0 99999.0
+CheckTrue '窗口比工作区还大 → fits=False（运行时限制布局）' (-not [bool]$g.fits)
+CheckNear '超大窗口退化贴住工作区左上角 x' $g.x $g.area.Left
+CheckNear '超大窗口退化贴住工作区左上角 y' $g.y $g.area.Top
+
+$g = Get-PetContainedPos $desk $curW $curH ([double]::NaN) 100.0
+Check 'NaN 坐标 → 不返回可落位区域（调用方保持原位）' $null $g.area
+$g = Get-PetContainedPos @() $curW $curH 100.0 100.0
+Check '无可用屏幕 → area 为空' $null $g.area
+
+Write-Host ""
+Write-Host "=== 11. 拖拽默认必须整窗留在桌面内（不再允许只露40px） ===" -ForegroundColor Cyan
+$one = @(@{ Left = 0.0; Top = 0.0; Right = 1857.0; Bottom = 1080.0; Primary = $true })
+$p = Get-DragWindowPos 800.0 400.0 99999.0 0.0 1.0 $one $curW $curH
+CheckNear '向右猛拖 → 右边贴工作区右缘，不是停在 Right-40' $p.left (1857.0 - $curW)
+$p = Get-DragWindowPos 800.0 400.0 -99999.0 99999.0 1.0 $one $curW $curH
+CheckNear '向左下猛拖 → x 回到 Left' $p.left 0.0
+CheckNear '向左下猛拖 → y 回到 Bottom-winH' $p.top (1080.0 - $curH)
+CheckTrue '默认 keepPx=0 套用完整夹紧（结果矩形不越任何边）' (($p.left -ge 0.0) -and ($p.top -ge 0.0) -and ($p.left + $curW -le 1857.0) -and ($p.top + $curH -le 1080.0))
+
+Write-Host ""
 if ($script:fail -eq 0) { Write-Host ("全部通过：{0} 项" -f $script:pass) -ForegroundColor Green; exit 0 }
 else { Write-Host ("失败 {0} 项 / 通过 {1} 项" -f $script:fail, $script:pass) -ForegroundColor Red; exit 1 }

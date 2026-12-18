@@ -77,7 +77,7 @@ $rc0 = New-Object KunPet.DragRect
 [void][KunPet.WindowDrag]::GetWindowRect($hwnd, [ref]$rc0)
 Write-Host ("起点 rect=({0},{1},{2},{3})" -f $rc0.Left, $rc0.Top, $rc0.Right, $rc0.Bottom)
 
-$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$vs = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
 $bounds = @{
     Left = [double]$vs.X; Top = [double]$vs.Y
     Right = [double]$vs.Right; Bottom = [double]$vs.Bottom
@@ -85,7 +85,7 @@ $bounds = @{
 $wpx = [double]($rc0.Right - $rc0.Left)
 $hpx = [double]($rc0.Bottom - $rc0.Top)
 $move = 160.0
-$p = Get-DragWindowPos ([double]$rc0.Left) ([double]$rc0.Top) (-$move) 0.0 1.0 $bounds $wpx $hpx 40.0
+$p = Get-DragWindowPos ([double]$rc0.Left) ([double]$rc0.Top) (-$move) 0.0 1.0 $bounds $wpx $hpx 0.0
 $movedOk = [KunPet.WindowDrag]::MoveTo($hwnd, [int][math]::Round($p.left), [int][math]::Round($p.top))
 $win.Dispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::ApplicationIdle)
 

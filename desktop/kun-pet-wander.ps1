@@ -236,6 +236,92 @@ function Get-ClampedPos($bounds, [double]$winW, [double]$winH, [double]$x, [doub
     return @{ x = $cx; y = $cy }
 }
 
+# 把整个窗口夹进「某一块真实桌面」的工作区。
+#
+# 和 Get-ClampedPos 的区别：多显示器时，整块虚拟屏的并集矩形可能把显示器之间的
+# 空洞、不同屏的任务栏也算进去；只按并集夹紧，宠物仍可能落在没有桌面的坐标上。
+# 这里从 $areas（每块屏各自的工作区）中选一块：
+#   1) 与候选窗口重叠面积最大的那块；候选完全不在桌面内时，选距离最近的那块；
+#   2) 再把窗口左上角夹进该工作区，使整窗（不是只留 40px）都落在里面。
+# 返回 @{ x; y; area; areaIndex; fits }。fits=false 表示窗口本身比该工作区还大，
+# 此时贴住该区左上角，这是几何上能保证的最佳落点（运行时还会限制布局尺寸）。
+function Get-PetContainedPos(
+    $areas, [double]$winW, [double]$winH, [double]$x, [double]$y,
+    [double]$preferX = [double]::NaN, [double]$preferY = [double]::NaN
+) {
+    if ([double]::IsNaN($x) -or [double]::IsInfinity($x) -or
+        [double]::IsNaN($y) -or [double]::IsInfinity($y)) {
+        return @{ x = $x; y = $y; area = $null; areaIndex = -1; fits = $false }
+    }
+    if ([double]::IsNaN($winW) -or [double]::IsInfinity($winW) -or $winW -lt 0) { $winW = 0.0 }
+    if ([double]::IsNaN($winH) -or [double]::IsInfinity($winH) -or $winH -lt 0) { $winH = 0.0 }
+
+    $best = $null
+    $bestIndex = -1
+    $bestOverlap = -1.0
+    $bestDist2 = [double]::PositiveInfinity
+    $hasAnchor = (-not [double]::IsNaN($preferX)) -and (-not [double]::IsInfinity($preferX)) -and
+                 (-not [double]::IsNaN($preferY)) -and (-not [double]::IsInfinity($preferY))
+    $anchorHit = $false
+
+    $items = @($areas)
+    for ($i = 0; $i -lt $items.Count; $i++) {
+        $r = $items[$i]
+        if ($null -eq $r) { continue }
+        $l = [double]$r.Left; $t = [double]$r.Top; $rr = [double]$r.Right; $bb = [double]$r.Bottom
+        if ([double]::IsNaN($l) -or [double]::IsNaN($t) -or [double]::IsNaN($rr) -or [double]::IsNaN($bb)) { continue }
+        if ($rr -le $l -or $bb -le $t) { continue }
+
+        $ix = [math]::Min($x + $winW, $rr) - [math]::Max($x, $l)
+        $iy = [math]::Min($y + $winH, $bb) - [math]::Max($y, $t)
+        if ($ix -lt 0) { $ix = 0.0 }
+        if ($iy -lt 0) { $iy = 0.0 }
+        $overlap = $ix * $iy
+
+        $dx = 0.0
+        if ($x + $winW -lt $l) { $dx = $l - ($x + $winW) }
+        elseif ($x -gt $rr) { $dx = $x - $rr }
+        $dy = 0.0
+        if ($y + $winH -lt $t) { $dy = $t - ($y + $winH) }
+        elseif ($y -gt $bb) { $dy = $y - $bb }
+        $dist2 = ($dx * $dx) + ($dy * $dy)
+
+        $inAnchor = ($hasAnchor -and $preferX -ge $l -and $preferX -le $rr -and $preferY -ge $t -and $preferY -le $bb)
+        $better = $false
+        if ($null -eq $best) { $better = $true }
+        elseif ($inAnchor -and -not $anchorHit) { $better = $true }
+        elseif ($inAnchor -eq $anchorHit) {
+            if ($overlap -gt $bestOverlap) { $better = $true }
+            elseif ($overlap -eq $bestOverlap) {
+                if ($overlap -le 0 -and $dist2 -lt $bestDist2) { $better = $true }
+                elseif ($dist2 -eq $bestDist2 -and [bool]$r.Primary) { $better = $true }
+            }
+        }
+        if ($better) {
+            $best = $r; $bestIndex = $i
+            $bestOverlap = $overlap; $bestDist2 = $dist2; $anchorHit = $inAnchor
+        }
+    }
+
+    if ($null -eq $best) {
+        return @{ x = $x; y = $y; area = $null; areaIndex = -1; fits = $false }
+    }
+
+    $minX = [double]$best.Left; $minY = [double]$best.Top
+    $areaW = [double]$best.Right - $minX
+    $areaH = [double]$best.Bottom - $minY
+    $maxX = $minX + ($areaW - $winW)
+    $maxY = $minY + ($areaH - $winH)
+    if ($maxX -lt $minX) { $maxX = $minX }
+    if ($maxY -lt $minY) { $maxY = $minY }
+    $cx = [math]::Min([math]::Max($x, $minX), $maxX)
+    $cy = [math]::Min([math]::Max($y, $minY), $maxY)
+    return @{
+        x = [double]$cx; y = [double]$cy; area = $best; areaIndex = $bestIndex
+        fits = ($winW -le $areaW -and $winH -le $areaH)
+    }
+}
+
 # 一次拖拽 MouseMove 的落点：起点 + 像素位移（按 DPI 换成与起点相同的单位）+ 可选夹紧。
 # $bounds 为 $null 时只换算、不夹紧（便于单测「纯位移」）。
 # 返回 @{ left; top; moved; dir; deltaX; deltaY }
@@ -243,7 +329,7 @@ function Get-DragWindowPos(
     [double]$startLeft, [double]$startTop,
     [double]$deltaPxX, [double]$deltaPxY,
     [double]$scale,
-    $bounds, [double]$winW, [double]$winH, [double]$keepPx = 40.0
+    $bounds, [double]$winW, [double]$winH, [double]$keepPx = 0.0
 ) {
     $dx = Convert-PxToDip $deltaPxX $scale
     $dy = Convert-PxToDip $deltaPxY $scale
